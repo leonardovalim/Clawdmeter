@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include "sprint_net.h"
+#include "data.h"
 
 #define DEVICE_NAME "Clawdmeter"
 
@@ -498,13 +499,23 @@ bool ble_take_album_art(const uint8_t** buf, int* w, int* h) {
 #endif
 }
 
-void ble_send_telemetry(int battery_pct, int screen_id, bool charging) {
+void ble_send_telemetry(int battery_pct, int screen_id, bool charging,
+                        const UsageData* ud) {
     if (state == BLE_STATE_CONNECTED && tx_char) {
-        char buf[64];
-        snprintf(buf, sizeof(buf),
-            "{\"bat\":%d,\"sc\":%d,\"chg\":%d}",
+        char buf[200];
+        int len = snprintf(buf, sizeof(buf),
+            "{\"bat\":%d,\"sc\":%d,\"chg\":%d",
             battery_pct, screen_id, charging ? 1 : 0);
-        tx_char->setValue((uint8_t*)buf, strlen(buf));
+        if (ud && ud->has_burndown) {
+            len += snprintf(buf + len, sizeof(buf) - len,
+                ",\"bd_td\":%d,\"bd_dg\":%d,\"bd_dn\":%d,\"bd_tt\":%d"
+                ",\"bd_sn\":\"%s\",\"bd_src\":%d",
+                ud->bd_todo, ud->bd_doing, ud->bd_done, ud->bd_total,
+                ud->bd_name, ud->bd_source_wifi ? 1 : 0);
+        }
+        buf[len++] = '}';
+        buf[len] = '\0';
+        tx_char->setValue((uint8_t*)buf, len);
         tx_char->notify();
     }
 }

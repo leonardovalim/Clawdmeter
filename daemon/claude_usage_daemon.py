@@ -954,6 +954,19 @@ async def _enrich_extra_screens(payload: dict, telemetry: dict | None = None) ->
     if _asana_cache is not None:
         payload["bd"] = _asana_cache
 
+    # Se o dispositivo buscou Sprint por WiFi (bd_src=1), ele sobrescreve o dado
+    # do daemon no firmware (main.cpp sprint_net_get). Telemetry carrega o que o
+    # Cleitin está *realmente* mostrando — usa isso no log pra relatório e
+    # dispositivo não divergirem.
+    if telemetry and telemetry.get("bd_src") == 1:
+        payload["bd"] = {
+            "sn": str(telemetry.get("bd_sn", ""))[:15],
+            "td": int(telemetry.get("bd_td", 0) or 0),
+            "dg": int(telemetry.get("bd_dg", 0) or 0),
+            "dn": int(telemetry.get("bd_dn", 0) or 0),
+            "tt": int(telemetry.get("bd_tt", 0) or 0),
+        }
+
     _log_usage(payload)   # payload + telemetry → log do relatório
 
     # Don't echo telemetry back to the firmware — the device already knows its

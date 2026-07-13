@@ -580,7 +580,7 @@ void loop() {
             ui_update(&usage);
             // Send telemetry on every data receipt so the daemon always has a
             // fresh battery+screen snapshot to pair with this payload in the log.
-            ble_send_telemetry(pct, (int)cur_screen, charging);
+            ble_send_telemetry(pct, (int)cur_screen, charging, &usage);
             last_telem_ms = now_ms;
         } else {
             ble_send_nack();

@@ -203,7 +203,8 @@ def build_html(recs: list[dict]) -> str:
             rows = []
             for sc_id in sorted(screen_deltas):
                 rates = screen_deltas[sc_id]
-                if len(rates) < 2:
+                n = len(rates)
+                if n < 2:
                     continue
                 avg = statistics.mean(rates)
                 label = SCREEN_LABELS.get(sc_id, str(sc_id))
@@ -213,14 +214,16 @@ def build_html(recs: list[dict]) -> str:
                 rows.append(
                     f'<tr><td style="color:{TEXT}">{label}</td>'
                     f'<td style="color:{color}">{sign}{abs(avg):.1f}%/h</td>'
-                    f'<td style="color:{DIM}">{direction}</td></tr>')
+                    f'<td style="color:{DIM}">{direction}</td>'
+                    f'<td style="color:{DIM}">n={n}</td></tr>')
             bat_html = (
                 f'<h2>Bateria ao longo do tempo</h2>'
                 f'<div class="panel">{line_chart(bat_series, BLUE, label="Bateria %")}</div>'
                 f'<h2>Consumo por tela (média)</h2>'
                 f'<div class="panel"><table style="width:100%;border-collapse:collapse">'
                 f'<tr style="color:{DIM};font-size:12px"><th align="left">Tela</th>'
-                f'<th align="left">Taxa</th><th align="left"></th></tr>'
+                f'<th align="left">Taxa</th><th align="left"></th>'
+                f'<th align="left">Amostras</th></tr>'
                 f'{"".join(rows)}</table></div>')
 
     # Sprint block (last known)

@@ -501,12 +501,16 @@ void loop() {
     // Auto WiFi-setup: sem WiFi conectado E sem BLE por ~30s → sobe o portal
     // sozinho (onboarding). Cai quando WiFi ou BLE aparece — mas só se o portal
     // foi automático; o manual (gesto dos 2 botões) fica até o reboot pós-save.
+    // BLE é sempre prioridade: só dispara sozinho num dispositivo que nunca
+    // parou (sem bond salvo) — um dropout temporário de um dispositivo já
+    // pareado antes (ex: o host perdeu a retenção do link) não deve sequestrar
+    // a tela pro setup de WiFi; ele só precisa esperar o BLE reconectar.
     static uint32_t both_down_since = 0;
     bool data_link = sprint_net_wifi_up() || (ble_get_state() == BLE_STATE_CONNECTED);
     if (data_link) {
         both_down_since = 0;
         if (wifi_portal_active() && !wifi_portal_is_manual()) wifi_portal_stop();
-    } else if (!wifi_portal_active()) {
+    } else if (!wifi_portal_active() && !ble_has_bonds()) {
         if (both_down_since == 0) both_down_since = millis();
         else if (millis() - both_down_since >= WIFI_AUTO_PORTAL_MS) wifi_portal_start(false);
     }

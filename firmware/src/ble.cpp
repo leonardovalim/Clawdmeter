@@ -641,3 +641,23 @@ static void ble_media_key_tap(uint8_t bit) {
 void ble_media_play_pause(void)  { ble_media_key_tap(MEDIA_BIT_PLAY_PAUSE); }
 void ble_media_next_track(void)  { ble_media_key_tap(MEDIA_BIT_NEXT_TRACK); }
 void ble_media_prev_track(void)  { ble_media_key_tap(MEDIA_BIT_PREV_TRACK); }
+
+void ble_sleep_prepare(void) {
+    if (server) {
+        for (size_t i = 0; i < server->getConnectedCount(); i++) {
+            server->disconnect(server->getPeerInfo(i).getConnHandle());
+        }
+    }
+    NimBLEDevice::stopAdvertising();
+    NimBLEDevice::deinit(true);   // release controller + host stack
+    server = nullptr;             // demais ponteiros (hid_dev, *_char) são
+                                  // reatribuídos pelo ble_init() no wake
+    state = BLE_STATE_INIT;
+    // Ao reconectar, o onSubscribe do REQ_CHAR pede refresh imediato — a tela
+    // repopula na hora em vez de esperar o poll de 60s do daemon.
+    has_received_data = false;
+}
+
+void ble_sleep_wake(void) {
+    ble_init();
+}

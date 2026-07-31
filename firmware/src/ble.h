@@ -19,6 +19,13 @@ bool ble_has_bonds(void);
 // answer to "daemon says connected but no data arrives" lives here: a link with
 // enc=0 has every RX write dropped.
 void ble_debug_status(void);
+
+// Light-sleep hooks. prepare() tears the whole NimBLE stack down so the BT
+// controller can power-gate during light sleep; wake() re-runs ble_init().
+// Bonds live in NVS and survive deinit — the host reconnects without
+// re-pairing, and the daemon's dropout-reconnect machinery does the rest.
+void ble_sleep_prepare(void);
+void ble_sleep_wake(void);
 bool ble_has_data(void);
 const char* ble_get_data(void);
 // Album art: true when the art state changed since the last call. *buf == nullptr

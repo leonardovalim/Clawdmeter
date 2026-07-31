@@ -1168,9 +1168,17 @@ class Session:
     def _on_telemetry(self, _char, data: bytearray) -> None:
         """Parse device telemetry JSON: {"bat":85,"sc":1,"chg":0}."""
         try:
-            self.latest_telemetry = json.loads(data.decode())
+            msg = json.loads(data.decode())
         except (json.JSONDecodeError, UnicodeDecodeError):
-            pass
+            return
+        # The firmware NACKs a rejected write (unencrypted link, bad JSON)
+        # with {"err":true} on this same characteristic. Surface it — without
+        # this, a dropped write looks identical to a delivered one in the log.
+        if isinstance(msg, dict) and msg.get("err"):
+            log("Device NACKed our last write "
+                "(firmware rejected it — link not encrypted?)")
+            return
+        self.latest_telemetry = msg
 
     def _on_refresh(self, _char, data: bytearray) -> None:
         # REQ_CHAR carries a one-byte opcode: 0x01 = refresh, 0x1x = transport.
@@ -1230,13 +1238,17 @@ class Session:
 
     async def write_payload(self, payload: dict) -> bool:
         data = json.dumps(payload, separators=(",", ":")).encode()
-        log(f"Sending: {data.decode()}")
         try:
-            await self.client.write_gatt_char(RX_CHAR_UUID, data, response=False)
-            return True
+            # response=True waits for the ATT write response, so a failed
+            # write raises instead of being logged as sent. App-layer
+            # rejections (e.g. unencrypted link) still succeed at ATT —
+            # those come back as {"err":true} on TX_CHAR, see _on_telemetry.
+            await self.client.write_gatt_char(RX_CHAR_UUID, data, response=True)
         except BleakError as e:
-            log(f"Write failed: {e}")
+            log(f"Write failed: {e} — payload: {data.decode()}")
             return False
+        log(f"Sent: {data.decode()}")
+        return True
 
 
 def _is_encryption_error(exc: BaseException) -> bool:
@@ -1406,7 +1418,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
     if creds is not None:
         try:
             blob = json.dumps(creds, separators=(",", ":")).encode()
-            await client.write_gatt_char(PROV_CHAR_UUID, blob, response=False)
+            await client.write_gatt_char(PROV_CHAR_UUID, blob, response=True)
             log(f"WiFi provisioning sent (ssid={creds['ssid']})")
         except (BleakError, OSError, ValueError) as e:
             log(f"WiFi provisioning skipped: {e}")

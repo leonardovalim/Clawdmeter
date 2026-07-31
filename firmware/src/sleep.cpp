@@ -60,7 +60,11 @@ static void sleep_cycle(void) {
 void sleep_tick(void) {
     if (!board_caps().has_light_sleep) return;
     if (!idle_is_asleep()) return;              // ainda acordado ou em fade
-    if (wifi_portal_active()) return;           // portal é dono do rádio
+    if (wifi_portal_active()) {
+        // Portal aberto + idle expirado = ninguém usando a tela de setup.
+        // Fecha o portal e prossegue — o WiFi volta a ser STA no wake.
+        wifi_portal_stop();
+    }
     if (!IDLE_SLEEP_WHEN_CHARGING && power_hal_is_vbus_in()) return;
 
     Serial.println("sleep: entrando em light-sleep");

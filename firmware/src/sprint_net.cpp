@@ -229,6 +229,22 @@ void sprint_net_debug_status(void) {
     }
 }
 
+void sprint_net_sleep_prepare(void) {
+    // Derruba o STA pro rádio não ficar associado durante o light-sleep.
+    // Creds continuam em RAM/NVS — o wake re-associa.
+    if (s_ssid[0]) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+    }
+}
+
+void sprint_net_sleep_wake(void) {
+    if (!s_ssid[0]) return;
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(s_ssid, s_pw);
+    s_last_fetch = 0;   // sprint_net_tick fetcha assim que WL_CONNECTED
+}
+
 bool sprint_net_get(UsageData* out) {
     if (!s_have) return false;
     if (millis() - s_last_ok > SPRINT_FRESH_MS) return false;
@@ -251,4 +267,6 @@ bool sprint_net_get(UsageData*) { return false; }
 bool sprint_net_wifi_up(void) { return false; }
 void sprint_net_forget(void) {}
 void sprint_net_debug_status(void) { Serial.println("sprint_net: sem WiFi neste board"); }
+void sprint_net_sleep_prepare(void) {}
+void sprint_net_sleep_wake(void) {}
 #endif

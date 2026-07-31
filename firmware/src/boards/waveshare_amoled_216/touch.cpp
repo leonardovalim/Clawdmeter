@@ -79,3 +79,10 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     *pressed = touch_pressed;
     unrotate_touch(x, y);
 }
+
+void touch_hal_flush(void) {
+    int16_t tx[5], ty[5];
+    touch.getPoint(tx, ty, touch.getSupportTouchPoint());
+    touch_data_ready = false;
+    touch_pressed = false;
+}

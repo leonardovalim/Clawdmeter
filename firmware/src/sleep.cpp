@@ -72,10 +72,11 @@ void sleep_tick(void) {
 
     sprint_net_sleep_wake();
     ble_sleep_wake();
-    // O INT do CST9220 fica low até o dado ser lido; sem este flush o pino
-    // nunca mais gera edge e o touch morre depois de um wake-por-toque.
-    uint16_t tx, ty; bool tp;
-    touch_hal_read(&tx, &ty, &tp);
+    // Solta o INT do CST9220 (fica low até o dado ser lido) pra novos edges
+    // de toque voltarem a disparar o ISR. touch_hal_read não serve aqui: seu
+    // gate em touch_data_ready pula a leitura exatamente no caso que importa
+    // (toque durante o sono, ISR não rodou).
+    touch_hal_flush();
     // Começa o fade-in. O press que acordou fica swallowed (semântica do
     // idle_consume_wake_press) — a ação normal dispara no segundo toque.
     idle_consume_wake_press();

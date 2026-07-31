@@ -54,3 +54,6 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
     *y = touch_y;
     *pressed = touch_pressed;
 }
+
+// has_light_sleep é false neste board — o flush pós-sleep nunca é chamado.
+void touch_hal_flush(void) {}

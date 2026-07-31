@@ -15,3 +15,9 @@ void touch_hal_init(void);
 // whether any finger is currently down; coordinates are valid only when
 // pressed is true and are in display (post-orientation) coordinates.
 void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed);
+
+// Drain latched touch data so the controller releases its INT line (held low
+// while data is unread). Needed after light-sleep: a touch that woke the CPU
+// dropped INT while the ISR couldn't run, so touch_data_ready was never set
+// and touch_hal_read()'s gate would skip the read forever.
+void touch_hal_flush(void);

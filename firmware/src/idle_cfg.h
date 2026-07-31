@@ -21,3 +21,8 @@
 // fully ignored during sleep — useful if cats/sleeves brushing the panel
 // overnight would be a problem.
 #define IDLE_WAKE_ON_TOUCH          true
+
+// Light-sleep: período do timer-wake pra fazer poll das fontes que são só I2C
+// (PWR via AXP2101, IMU). Toque e botões laterais acordam na hora via GPIO;
+// PWR/movimento têm latência de até este valor.
+#define LIGHT_SLEEP_POLL_MS         1000

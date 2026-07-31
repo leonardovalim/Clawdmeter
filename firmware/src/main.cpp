@@ -11,6 +11,7 @@
 #include "usage_rate.h"
 #include "idle.h"
 #include "idle_cfg.h"
+#include "sleep.h"
 #include "brightness.h"
 #include "sprint_net.h"
 #include "wifi_portal.h"
@@ -396,6 +397,7 @@ static void pair_tick(void) {
 
 void loop() {
     idle_tick();
+    sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
     lv_timer_handler();
     ui_tick_anim();
     ble_tick();

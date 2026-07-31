@@ -134,6 +134,27 @@ static char owner_addr[18] = {0};   // owner identity address, e.g. "aa:bb:cc:dd
 static bool owner_set = false;
 static const char* ZERO_ADDR = "00:00:00:00:00:00";
 
+// --- Encryption watchdog ----------------------------------------------------
+//
+// Nothing in the data service *requires* encryption at the ATT layer (RX is a
+// plain WRITE), so a central can sit on an unencrypted link forever: it
+// connects, subscribes, writes usage JSON, and every write is silently dropped
+// by RxCallbacks. macOS lands in exactly that state whenever its own pairing
+// keys for us are gone (device removed from the Bluetooth panel, or a system
+// migration) — it happily reconnects the link-layer without ever pairing again,
+// while the host daemon writes without response and therefore sees no error at
+// all. Result: daemon says "connected, sending", macOS says connected, and the
+// screen sits on "Listening…" indefinitely.
+//
+// So we don't wait for the central to pair — we ask. While a link is
+// unencrypted we send a Security Request every SEC_RETRY_MS. If the peer lost
+// its keys but we still hold a bond for it, its pairing attempt lands on
+// NimBLE's BLE_GAP_EVENT_REPEAT_PAIRING handler, which drops our stale bond and
+// completes the fresh pairing — no gesture, no manual re-pair.
+static const uint32_t SEC_REQUEST_DELAY_MS = 800;   // let the fresh link settle
+static const uint32_t SEC_RETRY_MS         = 5000;  // re-ask while unencrypted
+static uint32_t sec_next_request_ms = 0;
+
 static void save_owner() {
     prefs.begin("clawd", false);
     prefs.putString("owner", owner_addr);
@@ -242,6 +263,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         if (s->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) {
             need_advertise = true;
         }
+        // Arm the encryption watchdog: if this link is still unencrypted shortly
+        // from now, we request pairing ourselves instead of waiting forever.
+        sec_next_request_ms = millis() + SEC_REQUEST_DELAY_MS;
     }
 
     void onDisconnect(NimBLEServer* s, NimBLEConnInfo& info, int reason) override {
@@ -260,6 +284,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         std::string id = info.getIdAddress().toString();
         Serial.printf("BLE: auth complete peer=%s bonded=%d enc=%d\n",
             id.c_str(), info.isBonded() ? 1 : 0, info.isEncrypted() ? 1 : 0);
+        if (!info.isEncrypted()) {
+            // Pairing was attempted and failed — leave the watchdog armed so we
+            // ask again, rather than silently accepting a useless link.
+            sec_next_request_ms = millis() + SEC_RETRY_MS;
+            return;
+        }
         if (id == ZERO_ADDR) return;
         if (!owner_set) {
             claim_owner(id);
@@ -277,6 +307,9 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
         std::string id = info.getIdAddress().toString();
         if (!info.isEncrypted()) {
             Serial.println("BLE: dropping RX write from unencrypted link");
+            // Tell the daemon — otherwise its write succeeds at the ATT layer
+            // and the drop is invisible on the host side.
+            ble_send_nack();
             return;
         }
         if (id == ZERO_ADDR) return;
@@ -334,7 +367,11 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 // device's own NVS, it doesn't affect who owns the data channel.
 class ProvCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
-        if (!info.isEncrypted()) return;                 // same gate as RxCallbacks
+        if (!info.isEncrypted()) {                       // same gate as RxCallbacks
+            Serial.println("BLE: dropping PROV write from unencrypted link");
+            ble_send_nack();
+            return;
+        }
         std::string v = chr->getValue();
         JsonDocument doc;
         if (deserializeJson(doc, v)) return;
@@ -440,6 +477,38 @@ void ble_tick(void) {
     if (need_advertise) {
         need_advertise = false;
         start_advertising();
+    }
+
+    // Encryption watchdog — see the SEC_* constants at the top of this file.
+    if (server && server->getConnectedCount() > 0 &&
+        (int32_t)(millis() - sec_next_request_ms) >= 0) {
+        sec_next_request_ms = millis() + SEC_RETRY_MS;
+        for (size_t i = 0; i < server->getConnectedCount(); i++) {
+            NimBLEConnInfo info = server->getPeerInfo(i);
+            if (info.isEncrypted()) continue;
+            int rc = 0;
+            bool ok = NimBLEDevice::startSecurity(info.getConnHandle(), &rc);
+            Serial.printf("BLE: link with %s unencrypted — requesting pairing (ok=%d rc=%d)\n",
+                info.getAddress().toString().c_str(), ok ? 1 : 0, rc);
+        }
+    }
+}
+
+void ble_debug_status(void) {
+    Serial.println("=== ble status ===");
+    Serial.printf("  state       : %d (CONNECTED=%d)\n", (int)state, (int)BLE_STATE_CONNECTED);
+    Serial.printf("  bonds       : %d\n", (int)NimBLEDevice::getNumBonds());
+    Serial.printf("  owner       : %s\n", owner_set ? owner_addr : "(none)");
+    Serial.printf("  got data    : %d\n", has_received_data ? 1 : 0);
+    size_t n = server ? server->getConnectedCount() : 0;
+    Serial.printf("  connections : %u\n", (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
+        NimBLEConnInfo info = server->getPeerInfo(i);
+        Serial.printf("    [%u] %s id=%s enc=%d bonded=%d auth=%d\n",
+            (unsigned)i, info.getAddress().toString().c_str(),
+            info.getIdAddress().toString().c_str(),
+            info.isEncrypted() ? 1 : 0, info.isBonded() ? 1 : 0,
+            info.isAuthenticated() ? 1 : 0);
     }
 }
 

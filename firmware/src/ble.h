@@ -15,6 +15,10 @@ const char* ble_get_device_name(void);
 const char* ble_get_mac_address(void);
 void ble_clear_bonds(void);
 bool ble_has_bonds(void);
+// Dumps link/bond/encryption state to serial (the `ble` serial command). The
+// answer to "daemon says connected but no data arrives" lives here: a link with
+// enc=0 has every RX write dropped.
+void ble_debug_status(void);
 bool ble_has_data(void);
 const char* ble_get_data(void);
 // Album art: true when the art state changed since the last call. *buf == nullptr

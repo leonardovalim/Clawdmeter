@@ -257,6 +257,7 @@ static void check_serial_cmd() {
             if (strcmp(cmd_buf, "screenshot") == 0) send_screenshot();
             else if (strcmp(cmd_buf, "buzz") == 0)  sound_hal_play_reset();
             else if (strcmp(cmd_buf, "wifi") == 0)  sprint_net_debug_status();
+            else if (strcmp(cmd_buf, "ble") == 0)   ble_debug_status();
             else if (strcmp(cmd_buf, "portal") == 0) wifi_portal_start(true);
             cmd_pos = 0;
         } else if (cmd_pos < CMD_BUF_SIZE - 1) {

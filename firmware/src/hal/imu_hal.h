@@ -9,3 +9,9 @@
 void    imu_hal_init(void);
 void    imu_hal_tick(void);
 uint8_t imu_hal_rotation_quadrant(void);
+
+// Edge-triggered motion detector for the light-sleep 1s poll: returns true
+// once when acceleration moved more than the board's threshold since the last
+// call. Boards without a meaningful IMU (or where motion-wake is undesirable)
+// return false always.
+bool imu_hal_motion_detected(void);

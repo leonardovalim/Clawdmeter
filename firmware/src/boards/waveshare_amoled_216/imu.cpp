@@ -64,3 +64,5 @@ void imu_hal_tick(void) {
 }
 
 uint8_t imu_hal_rotation_quadrant(void) { return current_rotation; }
+
+bool imu_hal_motion_detected(void) { return false; }  // real impl: Task 5 (2.16 only)

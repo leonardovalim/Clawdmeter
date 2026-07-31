@@ -12,7 +12,20 @@
 // PWR is NOT a wake pin: it lives behind the AXP2101 (I2C, no INT line), so
 // shared code polls it on the 1s timer wakeup instead.
 
+// NimBLEDevice::deinit(true) → esp_bt_controller_deinit() pode resetar a
+// matriz de GPIOs, desfazendo o INPUT_PULLUP dos botões e do INT do touch.
+// Reconfiguramos aqui ANTES de qualquer leitura ou arme de wake; sem isso os
+// pinos flutuam, leem LOW, e o device nunca arma GPIO wake — fica preso no
+// ciclo timer-wake pra sempre (ou até plugar USB, se IDLE_SLEEP_WHEN_CHARGING
+// for false).
+static void ensure_gpios_configured(void) {
+    pinMode(TP_INT,        INPUT_PULLUP);
+    pinMode(BTN_BACK_GPIO, INPUT_PULLUP);
+    pinMode(BTN_FWD_GPIO,  INPUT_PULLUP);
+}
+
 bool sleep_hal_wake_pins_idle(void) {
+    ensure_gpios_configured();
     if (digitalRead(TP_INT) == LOW) return false;   // touch event latched
     if (input_hal_is_held(INPUT_BTN_PRIMARY))   return false;
     if (input_hal_is_held(INPUT_BTN_SECONDARY)) return false;
@@ -20,6 +33,7 @@ bool sleep_hal_wake_pins_idle(void) {
 }
 
 void sleep_hal_prepare_gpio_wakeup(void) {
+    ensure_gpios_configured();
     gpio_wakeup_enable((gpio_num_t)TP_INT,        GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)BTN_BACK_GPIO, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)BTN_FWD_GPIO,  GPIO_INTR_LOW_LEVEL);

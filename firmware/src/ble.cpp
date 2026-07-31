@@ -418,7 +418,7 @@ void ble_init(void) {
 
     server = NimBLEDevice::createServer();
     static ServerCallbacks serverCb;
-    server->setCallbacks(&serverCb);
+    server->setCallbacks(&serverCb, false);  // static: NimBLE NÃO deleta no deinit
 
     // --- HID keyboard service ---
     hid_dev = new NimBLEHIDDevice(server);

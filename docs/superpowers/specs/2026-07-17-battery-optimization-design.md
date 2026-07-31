@@ -1,7 +1,7 @@
 # Battery optimization — fazer o Claudin durar um dia de trabalho
 
 **Date:** 2026-07-17
-**Status:** Andar 1 implementado (2026-07-31) — light-sleep no ocioso no 2.16. Medição da autonomia projetada em andamento via usage_report. Andar 2 (deep-sleep escalonado após ~1-2h de sono) pendente, gancho em sleep.h.
+**Status:** Andar 1 implementado e validado (2026-07-31) — light-sleep no ocioso funcional, 5 bugs corrigidos. Medição de autonomia pendente (rodar 1-2 noites). Andar 2 (deep-sleep escalonado) pendente, gancho em sleep.h.
 **Board alvo:** Waveshare AMOLED 2.16 (`waveshare_amoled_216`, ESP32-S3) — o device do usuário.
 
 ## Contexto & motivação
@@ -121,3 +121,36 @@ Portanto o wake do light-sleep combina:
 | Toque não acorda (INT não configurado como wake) | Garantir `gpio_wakeup_enable` no TP_INT=11 além do `attachInterrupt` normal. |
 | Brilho menor incomoda em ambiente claro | Manter ciclável; default só um pouco menor, não mínimo. |
 | Medição ainda ruidosa (poucas amostras por tela) | Já exibimos `n`; autonomia projetada usa o agregado de descarga, mais estável que por-tela. |
+
+## Implementation log (2026-07-31)
+
+**Branch:** `feat/battery-optimization` → merge `main`
+
+### Features (Andar 1)
+
+| Commit | Descrição |
+|--------|-----------|
+| `f0cba3d` | HAL de light-sleep (`sleep_hal`, `has_light_sleep`, stub IMU) |
+| `90dee97` | Hooks BLE (`ble_sleep_prepare`/`ble_sleep_wake`) |
+| `e7a5d7b` | Hooks WiFi (`sprint_net_sleep_prepare`/`sprint_net_sleep_wake`) |
+| `1f8a93f` | Núcleo `sleep.{h,cpp}` + integração no `loop()` |
+| `d1d0c54` | Wake por movimento via IMU (QMI8658, 0.15g threshold) |
+
+### Bugs corrigidos
+
+| Commit | Bug | Sintoma |
+|--------|-----|---------|
+| `a85881b` | NimBLE deleta `ServerCallbacks` static no deinit | Crash `heap_caps_free` |
+| `f86c598` | Disconnect GAP assíncrono antes do deinit | Crash `PC=0` no `nimble_port_run` |
+| `7652e17` | INT do CST9220 trava LOW pós-wake (ISR não rodou) | Touch morto após wake |
+| `923683b` | `esp_bt_controller_deinit()` reseta INPUT_PULLUP dos GPIOs | Device não acorda por toque/botão |
+| `50fc6ff` | Portal WiFi nunca fecha sozinho | Light-sleep bloqueado pra sempre |
+| `b020400` | Portal dispara durante advertising BLE (race 30s) | QR code sequestra tela após boot |
+
+### Próximos passos (fora do escopo deste merge)
+
+1. **Medição de autonomia:** deixar device 1-2 noites na bateria, comparar com baseline (~4.4%/h ocioso). Meta: <1%/h.
+2. **Andar 2 (deep-sleep escalonado):** só se autonomia ainda insuficiente. Gancho em `sleep.h`.
+3. **Daemon: race condition** `Service Discovery has not been performed yet` — acontece na 1ª conexão pós-pareamento, funciona na 2ª. Bug no `bleak`/daemon.
+4. **Vitórias aditivas:** brilho default menor, BLE connection interval, `WiFi.setSleep(true)`, heatmap gate.
+5. **Flash reliability:** `pio upload` falha com "chip stopped responding"; contorno: esptool.py `--before usb_reset` + 3 offsets (0x0, 0x8000, 0x10000).

@@ -643,12 +643,19 @@ void ble_media_next_track(void)  { ble_media_key_tap(MEDIA_BIT_NEXT_TRACK); }
 void ble_media_prev_track(void)  { ble_media_key_tap(MEDIA_BIT_PREV_TRACK); }
 
 void ble_sleep_prepare(void) {
+    NimBLEDevice::stopAdvertising();
     if (server) {
         for (size_t i = 0; i < server->getConnectedCount(); i++) {
             server->disconnect(server->getPeerInfo(i).getConnHandle());
         }
+        // disconnect() é assíncrono: sem esperar, o host task processa o
+        // evento de disconnect com o stack já desmontado pelo deinit
+        // (crash PC=0 em nimble_port_run). Timeout defensivo de 2s.
+        uint32_t deadline = millis() + 2000;
+        while (server->getConnectedCount() > 0 && (int32_t)(millis() - deadline) < 0) {
+            delay(10);
+        }
     }
-    NimBLEDevice::stopAdvertising();
     NimBLEDevice::deinit(true);   // release controller + host stack
     server = nullptr;             // demais ponteiros (hid_dev, *_char) são
                                   // reatribuídos pelo ble_init() no wake

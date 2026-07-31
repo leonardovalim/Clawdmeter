@@ -513,7 +513,10 @@ void loop() {
     if (data_link) {
         both_down_since = 0;
         if (wifi_portal_active() && !wifi_portal_is_manual()) wifi_portal_stop();
-    } else if (!wifi_portal_active() && !ble_has_bonds()) {
+    } else if (!wifi_portal_active() && !ble_has_bonds()
+               && ble_get_state() == BLE_STATE_INIT) {
+        // Só dispara o portal se o BLE nem inicializou. Se está anunciando,
+        // espera — o host pode só estar demorando pra conectar/re-bond.
         if (both_down_since == 0) both_down_since = millis();
         else if (millis() - both_down_since >= WIFI_AUTO_PORTAL_MS) wifi_portal_start(false);
     }

@@ -1,7 +1,7 @@
 # Battery optimization — fazer o Claudin durar um dia de trabalho
 
 **Date:** 2026-07-17
-**Status:** Design aprovado, pendente plano de implementação
+**Status:** Andar 1 implementado (2026-07-31) — light-sleep no ocioso no 2.16. Medição da autonomia projetada em andamento via usage_report. Andar 2 (deep-sleep escalonado após ~1-2h de sono) pendente, gancho em sleep.h.
 **Board alvo:** Waveshare AMOLED 2.16 (`waveshare_amoled_216`, ESP32-S3) — o device do usuário.
 
 ## Contexto & motivação

@@ -65,4 +65,24 @@ void imu_hal_tick(void) {
 
 uint8_t imu_hal_rotation_quadrant(void) { return current_rotation; }
 
-bool imu_hal_motion_detected(void) { return false; }  // real impl: Task 5 (2.16 only)
+// Wake-por-movimento pro light-sleep: lê o acelerômetro na cadência do poll
+// externo (1s, chamado pelo sleep.cpp) e dispara quando o delta contra a
+// última amostra passa do limiar — device parado na mesa fica abaixo de ~0.02g
+// de ruído; pegar no device ou esbarrar na mesa passa de 0.15g folgado.
+#define IMU_WAKE_DELTA_G  0.15f
+
+bool imu_hal_motion_detected(void) {
+    if (!imu_ok) return false;
+    static float lax = 0, lay = 0, laz = 0;
+    static bool primed = false;
+    float ax, ay, az;
+    if (!imu.getAccelerometer(ax, ay, az)) return false;
+    bool moved = false;
+    if (primed) {
+        float d = fabsf(ax - lax) + fabsf(ay - lay) + fabsf(az - laz);
+        moved = (d > IMU_WAKE_DELTA_G);
+    }
+    lax = ax; lay = ay; laz = az;
+    primed = true;
+    return moved;
+}

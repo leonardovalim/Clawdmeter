@@ -28,6 +28,13 @@ static void sleep_cycle(void) {
             // anterior continuam ativos e um pino segurado causaria wake
             // instantâneo pra sempre.
             esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+            // Um TP_INT preso em LOW (toque real ou espúrio durante o sono)
+            // deixa wake_pins_idle() falso pra sempre e o wake por GPIO
+            // desarmado pro resto do ciclo — sem isso o CST9220 nunca solta
+            // o INT (só quem lê o dado via I2C libera) e só sobra PWR/USB/
+            // movimento como saída, podendo travar o loop por tempo
+            // indefinido. Drena aqui pra soltar o INT assim que possível.
+            touch_hal_flush();
         }
         esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_POLL_MS * 1000ULL);
         esp_light_sleep_start();

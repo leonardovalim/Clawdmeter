@@ -290,6 +290,15 @@ class ServerCallbacks : public NimBLEServerCallbacks {
             sec_next_request_ms = millis() + SEC_RETRY_MS;
             return;
         }
+        // macOS only marks a bonded HID peripheral as "connected" for API
+        // purposes (retrieveConnectedPeripheralsWithServices_, used by the
+        // daemon to reconnect) once it has received an actual HID input
+        // report — see the tray.py macOS gotcha docs. Waking from light-sleep
+        // never presses a physical key (touch/IMU/PWR don't map to one), so
+        // without this nudge the link sits authenticated-but-invisible to the
+        // daemon until the user happens to press GPIO0/18. A no-op release
+        // report is enough to make macOS hold the link immediately.
+        ble_keyboard_release();
         if (id == ZERO_ADDR) return;
         if (!owner_set) {
             claim_owner(id);

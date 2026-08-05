@@ -61,6 +61,15 @@ PROV_CHAR_UUID = "4c41555a-4465-7669-6365-000000000005"
 POLL_INTERVAL = 60
 TICK = 5
 CONNECT_TIMEOUT = 20.0
+# A GATT write whose ATT response never arrives (half-open link: the ESP32 tore
+# NimBLE down mid-write, e.g. entering light-sleep, while CoreBluetooth still
+# believes the peripheral is connected) would otherwise await forever. The poll
+# loop is serialized on that await, so the daemon stops polling, never
+# re-evaluates `client.is_connected`, and the tray keeps reporting "connected"
+# while the device's 90s freshness clock expires into "No data". Same
+# unbounded-await hazard already bounded for start_notify below.
+WRITE_TIMEOUT = 10.0
+DISCONNECT_TIMEOUT = 5.0
 
 # macOS: token lives in Keychain (service "Claude Code-credentials").
 # Linux: token lives in ~/.claude/.credentials.json.
@@ -778,9 +787,18 @@ async def _fetch_album_art_rgb565() -> bytes | None:
 
 async def _send_album_art(client, art: bytes | None) -> bool:
     """Stream a cover (or a clear frame for None) to the device. True on success."""
+    # Every write here is bounded for the same reason as write_payload: these
+    # run inside the poll loop, so one unanswered ATT write on a half-open link
+    # would wedge usage polling too (see WRITE_TIMEOUT).
+    async def _write(value: bytes) -> None:
+        await asyncio.wait_for(
+            client.write_gatt_char(RX_CHAR_UUID, value, response=True),
+            timeout=WRITE_TIMEOUT,
+        )
+
     try:
         if art is None:
-            await client.write_gatt_char(RX_CHAR_UUID, b"CA\xff\x00", response=True)
+            await _write(b"CA\xff\x00")
             return True
         # Chunk to the negotiated MTU (ATT header 3 + our frame header 4). The
         # floor of 96 keeps chunk_idx comfortably inside one byte.
@@ -790,12 +808,15 @@ async def _send_album_art(client, art: bytes | None) -> bool:
         for idx in range(total):
             part = art[idx * chunk:(idx + 1) * chunk]
             flags = 1 if idx == total - 1 else 0
-            await client.write_gatt_char(
-                RX_CHAR_UUID, bytes((0x43, 0x41, idx, flags)) + part, response=True
-            )
+            await _write(bytes((0x43, 0x41, idx, flags)) + part)
         return True
     except (BleakError, OSError, AssertionError) as e:
         log(f"Album art send failed: {e}")
+        return False
+    except asyncio.TimeoutError:
+        # The next usage poll hits the same dead link and retires it there
+        # (write_payload → kill_link); nothing to tear down from here.
+        log(f"Album art send timed out after {WRITE_TIMEOUT:g}s")
         return False
 
 
@@ -1160,6 +1181,10 @@ class Session:
         # and pushes the new track/state instead of waiting out the 5s TICK.
         self.media_dirty = asyncio.Event()
         self._loop = asyncio.get_running_loop()
+        # Set when a bounded GATT operation times out: the link is half-open,
+        # so the poll loop must abandon this session and reconnect instead of
+        # spinning against a peripheral that never answers.
+        self.link_dead = False
         # Latest device telemetry (battery %, screen id, charging flag) —
         # refreshed by TX_CHAR notifications and injected into each payload
         # before logging so the usage report shows battery-per-screen.
@@ -1243,12 +1268,39 @@ class Session:
             # write raises instead of being logged as sent. App-layer
             # rejections (e.g. unencrypted link) still succeed at ATT —
             # those come back as {"err":true} on TX_CHAR, see _on_telemetry.
-            await self.client.write_gatt_char(RX_CHAR_UUID, data, response=True)
+            # Bounded because that response never arrives on a half-open link
+            # (see WRITE_TIMEOUT) and an unbounded await wedges the daemon.
+            await asyncio.wait_for(
+                self.client.write_gatt_char(RX_CHAR_UUID, data, response=True),
+                timeout=WRITE_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            log(f"Write timed out after {WRITE_TIMEOUT:g}s — link is half-open; "
+                "dropping it so the next cycle reconnects")
+            await self.kill_link()
+            return False
         except BleakError as e:
+            # An ATT-level error means the link still talks to us; let the
+            # normal `while client.is_connected` check decide its fate.
             log(f"Write failed: {e} — payload: {data.decode()}")
             return False
         log(f"Sent: {data.decode()}")
         return True
+
+    async def kill_link(self) -> None:
+        """Retire a half-open link so connect_and_run's loop exits and reconnects.
+
+        ``link_dead`` is what the loop actually tests: CoreBluetooth can keep
+        reporting ``is_connected`` on a peripheral that no longer answers, and
+        ``disconnect()`` on such a link can hang exactly like the write did —
+        so it is bounded too, and the flag stands on its own.
+        """
+        self.link_dead = True
+        try:
+            await asyncio.wait_for(self.client.disconnect(),
+                                   timeout=DISCONNECT_TIMEOUT)
+        except (BleakError, OSError, asyncio.TimeoutError) as e:
+            log(f"Disconnect of the half-open link failed: {e}")
 
 
 def _is_encryption_error(exc: BaseException) -> bool:
@@ -1418,17 +1470,27 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
     if creds is not None:
         try:
             blob = json.dumps(creds, separators=(",", ":")).encode()
-            await client.write_gatt_char(PROV_CHAR_UUID, blob, response=True)
+            # Bounded for the same reason as write_payload — this one runs
+            # before the poll loop, so an unbounded hang here means the device
+            # never receives a single payload after connecting.
+            await asyncio.wait_for(
+                client.write_gatt_char(PROV_CHAR_UUID, blob, response=True),
+                timeout=WRITE_TIMEOUT,
+            )
             log(f"WiFi provisioning sent (ssid={creds['ssid']})")
         except (BleakError, OSError, ValueError) as e:
             log(f"WiFi provisioning skipped: {e}")
+        except asyncio.TimeoutError:
+            log("WiFi provisioning timed out; continuing to the poll loop")
 
     last_poll = 0.0
     used_successfully = False
     cached_payload: dict | None = None
     art_sent_key: tuple | None = None
     try:
-        while client.is_connected and not stop_event.is_set():
+        # link_dead covers what is_connected cannot: CoreBluetooth still
+        # reports a half-open peripheral as connected (see Session.kill_link).
+        while client.is_connected and not session.link_dead and not stop_event.is_set():
             now = time.time()
             elapsed = now - last_poll
             if session.refresh_requested.is_set() or elapsed >= POLL_INTERVAL:
@@ -1502,9 +1564,13 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                 for w in waiters:
                     w.cancel()
     finally:
+        # Bounded: disconnecting a half-open link can hang exactly like the
+        # write that exposed it, and an unbounded await here would defeat
+        # Session.kill_link's timeout on the very next statement.
         try:
-            await client.disconnect()
-        except BleakError:
+            await asyncio.wait_for(client.disconnect(),
+                                   timeout=DISCONNECT_TIMEOUT)
+        except (BleakError, OSError, asyncio.TimeoutError):
             pass
 
     log("Device disconnected" if not stop_event.is_set() else "Stopping")

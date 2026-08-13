@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <esp_sleep.h>
+#include <esp_task_wdt.h>
 #include "sleep.h"
 #include "idle.h"
 #include "idle_cfg.h"
@@ -18,6 +19,7 @@
 // o ciclo inteiro — são religados por sleep_tick() depois do break.
 static void sleep_cycle(void) {
     while (true) {
+        esp_task_wdt_reset();
         // Armar GPIO wake com pino já assertado (dedo no painel segurando o
         // INT low, botão preso) = wake instantâneo. Nesse caso dorme só com
         // o timer e re-tenta armar na próxima volta.
@@ -81,6 +83,11 @@ void sleep_tick(void) {
 
     sleep_cycle();
 
+    // Deliberately not fed here: this cleanup (BLE stack re-init, touch INT
+    // release) is expected to finish in milliseconds. If any call inside it
+    // wedges, the TWDT armed in main.cpp's watchdog_init() has nothing
+    // resetting it and reboots with a backtrace instead of leaving the board
+    // stuck until a manual power cycle.
     sprint_net_sleep_wake();
     ble_sleep_wake();
     // Solta o INT do CST9220 (fica low até o dado ser lido) pra novos edges

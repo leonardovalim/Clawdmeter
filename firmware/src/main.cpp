@@ -3,6 +3,7 @@
 #include <lvgl.h>
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
 
 #include "data.h"
 #include "ui.h"
@@ -273,10 +274,30 @@ static void check_serial_cmd() {
 // reset line). Called exactly once at the start of setup().
 extern "C" void board_init(void);
 
+// Catches a fully wedged loop() — e.g. a blocking I2C or BLE call that never
+// returns inside the sleep/wake path — and reboots with a backtrace instead
+// of requiring a manual power cycle. Fed once per loop() iteration and once
+// per sleep_cycle() iteration (sleep.cpp), so legitimate long light-sleep
+// stretches never trip it; only a single iteration/call hanging past
+// timeout_ms does.
+static void watchdog_init(void) {
+    esp_task_wdt_config_t wdt_cfg = {
+        .timeout_ms = 12000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    if (esp_task_wdt_init(&wdt_cfg) == ESP_ERR_INVALID_STATE) {
+        esp_task_wdt_reconfigure(&wdt_cfg);  // arduino-esp32 already init'd it for idle tasks
+    }
+    esp_task_wdt_add(NULL);  // subscribe the loop task
+}
+
 void setup() {
     Serial.begin(115200);
     delay(300);
     Serial.println("{\"ready\":true}");
+
+    watchdog_init();
 
     board_init();
 
@@ -396,6 +417,7 @@ static void pair_tick(void) {
 }
 
 void loop() {
+    esp_task_wdt_reset();
     idle_tick();
     sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
     lv_timer_handler();

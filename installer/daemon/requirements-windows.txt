@@ -1,0 +1,13 @@
+# Windows-only dependency manifest for claude_usage_daemon_windows.py
+# The macOS/Linux daemons manage their own dependencies separately.
+bleak
+httpx
+pystray
+Pillow
+# Now-playing (GlobalSystemMediaTransportControls). winsdk is deprecated and
+# has no wheels for Python >= 3.14 — these are its per-namespace successors;
+# the daemon tries winsdk first, then falls back to winrt.*.
+winrt-runtime
+winrt-Windows.Media.Control
+winrt-Windows.Foundation
+winrt-Windows.Storage.Streams

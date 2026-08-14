@@ -83,13 +83,17 @@ void sleep_tick(void) {
 
     sleep_cycle();
 
-    // Deliberately not fed here: this cleanup (BLE stack re-init, touch INT
-    // release) is expected to finish in milliseconds. If any call inside it
-    // wedges, the TWDT armed in main.cpp's watchdog_init() has nothing
-    // resetting it and reboots with a backtrace instead of leaving the board
-    // stuck until a manual power cycle.
+    // Deliberately not fed here: this cleanup (BLE stack re-init, battery
+    // notify, touch INT release) is expected to finish in milliseconds. If
+    // any call inside it wedges, the TWDT armed in main.cpp's watchdog_init()
+    // has nothing resetting it and reboots with a backtrace instead of
+    // leaving the board stuck until a manual power cycle.
     sprint_net_sleep_wake();
     ble_sleep_wake();
+    // ble_sleep_wake() re-roda ble_init(), que reseta o characteristic de
+    // bateria pro placeholder de 100% — repõe o valor real na hora pra não
+    // ficar preso em 100% até a próxima mudança de pct no loop principal.
+    ble_set_battery_level(power_hal_battery_pct());
     // Solta o INT do CST9220 (fica low até o dado ser lido) pra novos edges
     // de toque voltarem a disparar o ISR. touch_hal_read não serve aqui: seu
     // gate em touch_data_ready pula a leitura exatamente no caso que importa

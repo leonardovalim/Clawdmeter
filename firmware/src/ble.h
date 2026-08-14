@@ -34,6 +34,12 @@ bool ble_take_album_art(const uint8_t** buf, int* w, int* h);
 struct UsageData;
 void ble_send_telemetry(int battery_pct, int screen_id, bool charging,
                         const struct UsageData* ud = nullptr);
+// Pushes the real battery % into the standard BLE Battery Service (0x2A19)
+// so the OS's own Bluetooth device list shows it (not just our custom data
+// channel above). pct < 0 (no battery on this board) is a no-op. Safe to
+// call before ble_init() completes bonding — it just sets/notifies the GATT
+// value, independent of the custom data-service connection state.
+void ble_set_battery_level(int pct);
 void ble_send_nack(void);
 void ble_request_refresh(void);
 

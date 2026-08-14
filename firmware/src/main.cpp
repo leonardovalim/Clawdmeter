@@ -565,6 +565,7 @@ void loop() {
         last_pct = pct;
         last_charging = charging;
         ui_update_battery(pct, charging);
+        ble_set_battery_level(pct);
     }
     // Send telemetry on battery change or screen switch (throttled to 10s
     // so IMU rotation doesn't flood BLE — battery changes at 2s anyway).

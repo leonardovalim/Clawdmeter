@@ -54,7 +54,7 @@ if os.path.isdir(_VENV_SITE):
 # Re-exported here so daemon.tray_macos.TrayState / header_text also resolve.
 # ---------------------------------------------------------------------------
 
-from daemon.tray_common import TrayState, header_text  # noqa: E402,F401
+from daemon.tray_common import TrayState, header_text, battery_text  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +218,9 @@ def main() -> None:
         MenuItem(lambda _item: header_text(ts), None, enabled=False),
         # Non-clickable version line — confirms which checkout is running.
         MenuItem(version_text, None, enabled=False),
+        # Non-clickable battery line — device's own battery, from firmware
+        # telemetry (independent of the OS's Bluetooth battery indicator).
+        MenuItem(lambda _item: battery_text(ts), None, enabled=False),
         # Start-at-login toggle: checked= is a CALLABLE for live query.
         MenuItem("Start at login", _on_toggle, checked=lambda _item: autostart.is_enabled()),
         # Chime toggle: same live-query pattern. The daemon re-reads CONFIG_FILE
@@ -229,19 +232,23 @@ def main() -> None:
     )
 
     # --- setup callback (runs in pystray's setup thread, 1s poll) ---
-    prev_state: dict = {"state": None, "last_sync": None}
+    prev_state: dict = {"state": None, "last_sync": None, "battery": None}
 
     def _refresh(_icon: pystray.Icon) -> None:
         _icon.visible = True
         while _icon._running:  # type: ignore[attr-defined]
             current = ts.state
             last_sync = ts.last_sync
+            battery = ts.device_battery
             state_changed = current != prev_state["state"]
             # Refresh the tooltip/menu when last_sync advances too — not only on
             # state change. A healthy "connected" daemon polling a flat usage
             # value never changes state, so a transition-only refresh would
             # freeze the "last update HH:MM" tooltip and read as a dead daemon.
-            if state_changed or last_sync != prev_state["last_sync"]:
+            # Battery is included too: it can change between polls (telemetry
+            # notifies independently) without last_sync moving.
+            if (state_changed or last_sync != prev_state["last_sync"]
+                    or battery != prev_state["battery"]):
                 if state_changed:
                     _icon.icon = images[current]  # icon image depends on state only
                 _icon.title = header_text(ts)
@@ -250,6 +257,7 @@ def main() -> None:
                     _icon.notify(ts.reason or "Clawdmeter error", "Clawdmeter")
                 prev_state["state"] = current
                 prev_state["last_sync"] = last_sync
+                prev_state["battery"] = battery
                 _icon.update_menu()
             time.sleep(1.0)
 

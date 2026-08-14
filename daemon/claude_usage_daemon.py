@@ -1174,8 +1174,9 @@ async def poll_active_payload(selector: PlanSelector = _SELECTOR,
 
 
 class Session:
-    def __init__(self, client: BleakClient) -> None:
+    def __init__(self, client: BleakClient, tray_state=None) -> None:
         self.client = client
+        self.tray_state = tray_state
         self.refresh_requested = asyncio.Event()
         # Set after a transport command lands, so the poll loop wakes at once
         # and pushes the new track/state instead of waiting out the 5s TICK.
@@ -1204,6 +1205,8 @@ class Session:
                 "(firmware rejected it — link not encrypted?)")
             return
         self.latest_telemetry = msg
+        if self.tray_state is not None:
+            self.tray_state.set_device_status(msg.get("bat"), msg.get("chg"))
 
     def _on_refresh(self, _char, data: bytearray) -> None:
         # REQ_CHAR carries a one-byte opcode: 0x01 = refresh, 0x1x = transport.
@@ -1463,7 +1466,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
     # reconnect this bonded device by identifier instead of waiting passively.
     if not isinstance(target, str) and getattr(target, "address", None):
         save_cached_address(target.address)
-    session = Session(client)
+    session = Session(client, tray_state)
     await session.setup_refresh_subscription()
 
     creds = _read_wifi_creds()

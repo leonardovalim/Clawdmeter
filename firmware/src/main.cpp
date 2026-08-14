@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include <esp_system.h>
 
 #include "data.h"
 #include "ui.h"
@@ -251,6 +252,35 @@ static void send_screenshot() {
 #endif
 }
 
+static const char* reset_reason_str(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:   return "POWERON (power-on / cabo plugado)";
+        case ESP_RST_EXT:       return "EXT (reset externo/botão)";
+        case ESP_RST_SW:        return "SW (esp_restart / esptool)";
+        case ESP_RST_PANIC:     return "PANIC (crash/exceção)";
+        case ESP_RST_INT_WDT:   return "INT_WDT (interrupt watchdog)";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT (nosso watchdog do loop travado)";
+        case ESP_RST_WDT:       return "WDT (outro watchdog)";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT (queda de tensão)";
+        case ESP_RST_SDIO:      return "SDIO";
+        case ESP_RST_USB:       return "USB (reset via porta USB nativa, ex: flash/esptool)";
+        case ESP_RST_JTAG:      return "JTAG";
+        case ESP_RST_EFUSE:     return "EFUSE (erro de efuse)";
+        case ESP_RST_PWR_GLITCH: return "PWR_GLITCH (glitch de energia)";
+        case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP (dupla exceção)";
+        default:                return "outro/desconhecido";
+    }
+}
+
+// Serial "status": motivo do último reset + uptime, pra distinguir um wake
+// normal do light-sleep de uma recuperação real do watchdog sem precisar
+// reflashar (o que apagaria o registrador de reset antes de lermos).
+static void print_status(void) {
+    Serial.printf("reset reason: %s\n", reset_reason_str(esp_reset_reason()));
+    Serial.printf("uptime_ms: %lu\n", (unsigned long)millis());
+    Serial.printf("free heap: %u bytes\n", (unsigned)esp_get_free_heap_size());
+}
+
 static void check_serial_cmd() {
     while (Serial.available()) {
         char c = Serial.read();
@@ -261,6 +291,7 @@ static void check_serial_cmd() {
             else if (strcmp(cmd_buf, "wifi") == 0)  sprint_net_debug_status();
             else if (strcmp(cmd_buf, "ble") == 0)   ble_debug_status();
             else if (strcmp(cmd_buf, "portal") == 0) wifi_portal_start(true);
+            else if (strcmp(cmd_buf, "status") == 0) print_status();
             cmd_pos = 0;
         } else if (cmd_pos < CMD_BUF_SIZE - 1) {
             cmd_buf[cmd_pos++] = c;

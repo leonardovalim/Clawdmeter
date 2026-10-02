@@ -12,11 +12,28 @@
 #include "hal/touch_hal.h"
 #include "hal/sleep_hal.h"
 #include "hal/imu_hal.h"
+#include "hal/sound_hal.h"
 
 // Roda o ciclo de sono: dorme em light-sleep, acorda a cada
 // LIGHT_SLEEP_POLL_MS (timer) pra poll das fontes I2C-only, e só retorna num
 // wake "de verdade" (GPIO, PWR, USB, movimento). BLE e WiFi ficam desligados
 // o ciclo inteiro — são religados por sleep_tick() depois do break.
+static bool     reset_armed = false;
+static uint32_t reset_deadline_ms = 0;
+static bool     reset_woke = false;          // este wake foi pelo deadline
+static uint32_t reset_chimed_at_ms = 0;      // 0 = nenhum chime pendente de dedupe
+
+void sleep_set_reset_deadline(bool armed, uint32_t deadline_ms) {
+    reset_armed = armed;
+    reset_deadline_ms = deadline_ms;
+}
+
+bool sleep_take_reset_chimed(void) {
+    bool fresh = reset_chimed_at_ms != 0 && (millis() - reset_chimed_at_ms) < 10UL * 60UL * 1000UL;
+    reset_chimed_at_ms = 0;
+    return fresh;
+}
+
 static void sleep_cycle(void) {
     while (true) {
         esp_task_wdt_reset();
@@ -59,6 +76,11 @@ static void sleep_cycle(void) {
             Serial.println("sleep: wake por USB plugado");
             break;
         }
+        if (reset_armed && (int32_t)(millis() - reset_deadline_ms) >= 0) {
+            Serial.println("sleep: wake pelo reset da sessão (chime)");
+            reset_woke = true;
+            break;
+        }
         if (imu_hal_motion_detected()) {
             Serial.println("sleep: wake por movimento");
             break;
@@ -99,6 +121,12 @@ void sleep_tick(void) {
     // gate em touch_data_ready pula a leitura exatamente no caso que importa
     // (toque durante o sono, ISR não rodou).
     touch_hal_flush();
+    if (reset_woke) {
+        reset_woke = false;
+        reset_armed = false;                 // um chime por deadline
+        reset_chimed_at_ms = millis() ? millis() : 1;
+        sound_hal_play_reset();
+    }
     // Começa o fade-in. O press que acordou fica swallowed (semântica do
     // idle_consume_wake_press) — a ação normal dispara no segundo toque.
     idle_consume_wake_press();

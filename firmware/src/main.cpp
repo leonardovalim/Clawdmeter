@@ -28,6 +28,33 @@
 
 static UsageData usage = {};
 
+// Adaptive idle timeout inputs (see idle_cfg.h for the formula). Tracks how
+// long session_pct has gone unchanged; usage_rate_per_hour() covers the
+// "heavy pace" side, no separate state needed for that.
+static float    last_seen_session_pct = -1.0f;  // sentinel: no sample yet
+static uint32_t last_pct_change_ms = 0;
+
+// Slides IDLE_TIMEOUT_MS down toward IDLE_TIMEOUT_MIN_MS the longer
+// session_pct has sat unchanged (nobody's likely at the machine), and up
+// toward +IDLE_TIMEOUT_HEAVY_BONUS_MS the closer usage pace is to the Heavy
+// tier (someone's clearly at the machine, working hard). Called every
+// loop() so the stale side keeps sliding even between BLE payloads.
+static uint32_t compute_idle_timeout_ms(uint32_t now) {
+    uint32_t stale_ms = now - last_pct_change_ms;
+    float stale_frac = (float)stale_ms / (float)PCT_STALE_RAMP_MS;
+    if (stale_frac > 1.0f) stale_frac = 1.0f;
+
+    float rate = usage_rate_per_hour();  // -1 while warming up/unknown
+    float rate_frac = (rate <= 0.0f) ? 0.0f : rate / USAGE_RATE_HEAVY_PCT_PER_HOUR;
+    if (rate_frac > 1.0f) rate_frac = 1.0f;
+
+    float ms = (float)IDLE_TIMEOUT_MS
+             - (float)(IDLE_TIMEOUT_MS - IDLE_TIMEOUT_MIN_MS) * stale_frac
+             + (float)IDLE_TIMEOUT_HEAVY_BONUS_MS * rate_frac;
+    if (ms < (float)IDLE_TIMEOUT_MIN_MS) ms = (float)IDLE_TIMEOUT_MIN_MS;
+    return (uint32_t)ms;
+}
+
 // ---- LVGL draw buffers (partial render mode) ----
 // PSRAM-equipped boards (S3) can comfortably hold larger strips. PSRAM-free
 // boards (e.g. ESP32-C6) allocate from internal SRAM, so we shrink the strip
@@ -335,6 +362,7 @@ void setup() {
     display_hal_init();
     display_hal_begin();
     idle_init();        // takes over panel brightness and starts the idle timer
+    last_pct_change_ms = millis();  // avoid looking "stale" before the first payload
     brightness_init();  // load the user's saved brightness level and apply via idle
 
     power_hal_init();
@@ -449,6 +477,9 @@ static void pair_tick(void) {
 
 void loop() {
     esp_task_wdt_reset();
+    // Recomputed every loop() (not just on fresh BLE data) so the stale side
+    // of the ramp keeps sliding even while disconnected or between polls.
+    if (usage.valid) idle_set_timeout_ms(compute_idle_timeout_ms(millis()));
     idle_tick();
     sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
     lv_timer_handler();
@@ -620,13 +651,26 @@ void loop() {
 
     if (ble_has_data()) {
         if (parse_json(ble_get_data(), &usage)) {
+            // Feeds the adaptive idle timeout's stale side (see idle_cfg.h);
+            // epsilon avoids float jitter from re-parsing the same value.
+            if (last_seen_session_pct < 0.0f ||
+                fabsf(usage.session_pct - last_seen_session_pct) > 0.05f) {
+                last_seen_session_pct = usage.session_pct;
+                last_pct_change_ms = millis();
+            }
+            // Arma o wake por deadline: se o device dormir (BLE off) antes do
+            // reset da sessão, sleep_cycle() acorda na hora e toca o chime.
+            // Só vale a pena se havia algo a "zerar" (>=5%).
+            sleep_set_reset_deadline(
+                usage.chime && usage.session_pct >= 5.0f && usage.session_reset_mins >= 0,
+                millis() + (uint32_t)usage.session_reset_mins * 60000UL + 20000UL);
             int g_before = usage_rate_group();
             bool session_reset = usage_rate_sample(usage.session_pct);
             int g_after = usage_rate_group();
             // 5-hour session limit refilled → chime so the user knows they can
             // use Claude again (no-op on boards without a buzzer). Gated on the
             // daemon's opt-in `chime` config; the `buzz` serial cmd ignores it.
-            if (session_reset && usage.chime) {
+            if (session_reset && usage.chime && !sleep_take_reset_chimed()) {
                 Serial.println("session reset detected — chime");
                 sound_hal_play_reset();
             }

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 void idle_init(void);
 void idle_tick(void);
@@ -10,6 +11,13 @@ void idle_note_activity(void);
 // here. Applied immediately if the screen is currently fully awake; otherwise
 // picked up by the next fade-in. See brightness.{h,cpp}.
 void idle_set_awake_brightness(uint8_t level);
+
+// Sets the current "awake → sleep" delay used by the STATE_AWAKE check in
+// idle_tick(). main.cpp recomputes this every loop() from how stale/heavy
+// usage looks (see idle_cfg.h) and pushes it in here — idle.cpp itself has
+// no notion of usage %, it just applies whatever delay it's given. Defaults
+// to IDLE_TIMEOUT_MS until the first call.
+void idle_set_timeout_ms(uint32_t ms);
 
 // Returns true if this press was consumed as a wake-up (caller MUST skip the
 // button's normal action). Returns false when already awake — also notes the

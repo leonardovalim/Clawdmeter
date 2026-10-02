@@ -1624,7 +1624,7 @@ async def main(tray_state=None) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 10)  # cap curto: após o sono o device volta a anunciar e queremos reconectar rápido
             continue
 
         addr = target if isinstance(target, str) else target.address
@@ -1643,7 +1643,7 @@ async def main(tray_state=None) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 10)  # cap curto: após o sono o device volta a anunciar e queremos reconectar rápido
         else:
             backoff = 1
 

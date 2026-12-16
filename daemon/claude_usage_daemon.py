@@ -191,7 +191,33 @@ _asana_cache:     dict | None = None
 _asana_last_poll: float       = 0.0
 
 
+LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def rotate_log_if_needed(fd: int = 1, max_bytes: int = LOG_MAX_BYTES) -> bool:
+    """Rotaciona o log quando o stdout é um arquivo regular acima de max_bytes.
+
+    No macOS o launchd aponta o stdout do tray para ~/Library/Logs/...out.log e
+    nunca rotaciona (chegou a 45 MB). O arquivo é aberto em append, então copiar
+    para "<log>.1" e truncar é seguro: as próximas escritas começam do zero.
+    Nunca levanta exceção (logar não pode derrubar o daemon). Retorna se rotacionou.
+    """
+    try:
+        import stat as _stat
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+            return False
+        import fcntl
+        path = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0].decode()
+        shutil.copyfile(path, path + ".1")
+        os.ftruncate(fd, 0)
+        return True
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
 def log(msg: str) -> None:
+    rotate_log_if_needed()
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 

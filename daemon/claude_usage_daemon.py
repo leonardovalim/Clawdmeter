@@ -105,6 +105,21 @@ def reconnect_delay(failures: int) -> float:
     return 30.0 if failures <= 30 else 60.0
 
 
+# O firmware considera o dado vivo por 90 s (DATA_FRESH_MS); durante o backoff do
+# poll o payload em cache é reenviado nesse intervalo pra tela não cair em "No data".
+KEEPALIVE_INTERVAL = POLL_INTERVAL
+
+
+def keepalive_due(now: float, last_send: float) -> bool:
+    return now - last_send >= KEEPALIVE_INTERVAL
+
+
+def next_conn_failures(current: int, session_connected: bool) -> int:
+    """Uma sessão que chegou a conectar (mesmo com polls falhando, ex.: token
+    expirado) não é falha de conexão: zera. Só conexão que não abriu soma."""
+    return 0 if session_connected else current + 1
+
+
 def should_log_failure(failures: int) -> bool:
     """Loga a 1ª falha seguida e depois só a cada 20ª (o log chegou a 45 MB)."""
     return failures == 1 or (failures > 1 and failures % 20 == 0)
@@ -112,6 +127,9 @@ def should_log_failure(failures: int) -> bool:
 
 # Falhas de conexão seguidas (atualizado pelo laço principal, lido pelos logs).
 _conn_failures = 0
+# True se connect_and_run chegou a conectar nesta tentativa (mesmo que depois
+# a sessão termine "sem sucesso" por falha de poll).
+_session_connected = False
 
 # Último Retry-After visto numa falha de poll_api (consumido pelo loop).
 _last_retry_after: float | None = None
@@ -1555,6 +1573,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         return False
 
     log("Connected")
+    global _session_connected
+    _session_connected = True
     # Cache the resolved address/UUID so a later run can ask the OS to
     # reconnect this bonded device by identifier instead of waiting passively.
     if not isinstance(target, str) and getattr(target, "address", None):
@@ -1580,6 +1600,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
             log("WiFi provisioning timed out; continuing to the poll loop")
 
     last_poll = 0.0
+    last_send = 0.0     # último write_payload bem-sucedido (keep-alive do backoff)
     poll_failures = 0
     used_successfully = False
     cached_payload: dict | None = None
@@ -1592,6 +1613,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
             elapsed = now - last_poll
             if session.refresh_requested.is_set() or elapsed >= POLL_INTERVAL:
                 session.refresh_requested.clear()
+                consume_retry_after()   # descarta Retry-After de um poll anterior
                 payload = await poll_active_payload(
                     telemetry=session.latest_telemetry or None)
                 if payload is None:
@@ -1614,9 +1636,12 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         # so the firmware's 90s freshness clock doesn't expire into
                         # "No data" while we're most likely still sitting at
                         # whatever % we last reported (e.g. 100%, exhausted).
-                        if await session.write_payload(cached_payload) and tray_state is not None:
-                            tray_state.set_connected(time.time())
+                        if await session.write_payload(cached_payload):
+                            last_send = time.time()
+                            if tray_state is not None:
+                                tray_state.set_connected(time.time())
                 elif await session.write_payload(payload):
+                    last_send = time.time()
                     last_poll = time.time()
                     poll_failures = 0
                     used_successfully = True
@@ -1638,8 +1663,17 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         cached_payload.pop("mi", None)
                     else:
                         cached_payload["mi"] = mi
-                    if await session.write_payload(cached_payload) and tray_state is not None:
-                        tray_state.set_connected(time.time())
+                    if await session.write_payload(cached_payload):
+                        last_send = time.time()
+                        if tray_state is not None:
+                            tray_state.set_connected(time.time())
+                # Backoff do poll em curso: reenvia o cache a cada ≤ 60 s, senão o
+                # firmware (90 s de frescor) cai em "No data".
+                if poll_failures > 0 and keepalive_due(time.time(), last_send):
+                    if await session.write_payload(cached_payload):
+                        last_send = time.time()
+                        if tray_state is not None:
+                            tray_state.set_connected(time.time())
             else:
                 # Sem payload em cache e poll ainda não vencido: nada consome o
                 # evento, e um media_dirty setado faria o wait() abaixo voltar
@@ -1714,7 +1748,7 @@ async def main(tray_state=None) -> None:
     log("=== Claude Usage Tracker Daemon (BLE, macOS) ===")
     log(f"Poll interval: {POLL_INTERVAL}s")
 
-    global _conn_failures
+    global _conn_failures, _session_connected
     skip_addr: str | None = None  # macOS: a peripheral to skip for one cycle
     while not stop_event.is_set():
         # Apply any pending skip exactly once, then clear it so the next
@@ -1735,9 +1769,10 @@ async def main(tray_state=None) -> None:
             continue
 
         addr = target if isinstance(target, str) else target.address
+        _session_connected = False
         ok = await connect_and_run(target, stop_event, tray_state)
         if not ok:
-            _conn_failures += 1
+            _conn_failures = next_conn_failures(_conn_failures, _session_connected)
             backoff = reconnect_delay(_conn_failures)
             if tray_state is not None:
                 tray_state.set_scanning()

@@ -60,11 +60,34 @@ static void unrotate_touch(uint16_t* x, uint16_t* y) {
     }
 }
 
+// O CST9220 segura o INT em LOW até o dado ser lido. Com o ISR só em FALLING,
+// um INT que já está baixo nunca gera outra borda: se uma leitura I2C falhar
+// uma vez (getPoint devolve 0 em silêncio), o toque morreria pra sempre. Por
+// isso lê também quando o INT está em LOW, e recupera o barramento depois de
+// falhas seguidas.
+#define TOUCH_I2C_RECOVER_AFTER 3
+static uint8_t touch_fail_count = 0;
+
+static void touch_i2c_recover(void) {
+    Serial.println("touch: INT preso em LOW com I2C sem resposta — recuperando barramento");
+    Wire.end();
+    Wire.begin(IIC_SDA, IIC_SCL);
+}
+
 void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
-    if (touch_data_ready) {
-        touch_data_ready = false;
+    const bool int_low = (digitalRead(TP_INT) == LOW);
+    if (touch_data_ready || int_low) {
+        touch_data_ready = false;   // zera ANTES de ler: borda durante o getPoint não se perde
         int16_t tx[5], ty[5];
         uint8_t n = touch.getPoint(tx, ty, touch.getSupportTouchPoint());
+        if (n == 0 && int_low) {
+            if (++touch_fail_count >= TOUCH_I2C_RECOVER_AFTER) {
+                touch_fail_count = 0;
+                touch_i2c_recover();
+            }
+        } else {
+            touch_fail_count = 0;
+        }
         if (n > 0) {
             touch_pressed = true;
             // The CST9220's reported frame (even after setSwapXY/setMirrorXY) is
@@ -89,10 +112,13 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
 }
 
 void touch_hal_flush(void) {
-    int16_t tx[5], ty[5];
-    touch.getPoint(tx, ty, touch.getSupportTouchPoint());
+    // Zera a flag ANTES de ler: uma borda que chegue durante o getPoint fica
+    // registrada em vez de ser apagada com o INT em LOW.
     touch_data_ready = false;
     touch_pressed = false;
+    touch_fail_count = 0;
+    int16_t tx[5], ty[5];
+    touch.getPoint(tx, ty, touch.getSupportTouchPoint());
 }
 
 #ifdef DIAG_SLEEP

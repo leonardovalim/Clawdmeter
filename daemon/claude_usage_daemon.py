@@ -60,6 +60,46 @@ PROV_CHAR_UUID = "4c41555a-4465-7669-6365-000000000005"
 
 POLL_INTERVAL = 60
 TICK = 5
+POLL_BACKOFF_MAX = 600      # teto do backoff exponencial do poll (s)
+RETRY_AFTER_MAX = 3600      # teto aceito pra um Retry-After do servidor (s)
+
+
+def next_poll_delay(failures: int, retry_after: float | None = None) -> float:
+    """Segundos até o próximo poll da API depois de ``failures`` falhas seguidas.
+
+    Sem falhas: POLL_INTERVAL. Com falhas: dobra a cada falha (60, 120, 240…)
+    até POLL_BACKOFF_MAX. Um Retry-After do servidor vale mesmo acima desse
+    teto (até RETRY_AFTER_MAX). Antes, ``last_poll`` só avançava com sucesso e
+    uma falha repetia o poll a cada TICK de 5 s.
+    """
+    if failures <= 0:
+        delay = float(POLL_INTERVAL)
+    else:
+        delay = float(min(POLL_INTERVAL * (2 ** (failures - 1)), POLL_BACKOFF_MAX))
+    if retry_after is not None:
+        delay = max(delay, min(float(retry_after), float(RETRY_AFTER_MAX)))
+    return delay
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After em segundos; datas HTTP e valores inválidos/negativos → None."""
+    if value is None:
+        return None
+    try:
+        secs = float(value)
+    except (TypeError, ValueError):
+        return None
+    return secs if secs >= 0 else None
+
+
+# Último Retry-After visto numa falha de poll_api (consumido pelo loop).
+_last_retry_after: float | None = None
+
+
+def consume_retry_after() -> float | None:
+    global _last_retry_after
+    value, _last_retry_after = _last_retry_after, None
+    return value
 CONNECT_TIMEOUT = 20.0
 # A GATT write whose ATT response never arrives (half-open link: the ESP32 tore
 # NimBLE down mid-write, e.g. entering light-sleep, while CoreBluetooth still
@@ -1017,6 +1057,8 @@ async def poll_api(token: str) -> dict | None:
             # fall through to the header-parsing code below
         else:
             log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
+            global _last_retry_after
+            _last_retry_after = parse_retry_after(resp.headers.get("retry-after"))
             return None
 
     def hdr(name: str, default: str = "0") -> str:
@@ -1493,6 +1535,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
             log("WiFi provisioning timed out; continuing to the poll loop")
 
     last_poll = 0.0
+    poll_failures = 0
     used_successfully = False
     cached_payload: dict | None = None
     art_sent_key: tuple | None = None
@@ -1507,7 +1550,12 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                 payload = await poll_active_payload(
                     telemetry=session.latest_telemetry or None)
                 if payload is None:
-                    log("No usable config dir this cycle")
+                    poll_failures += 1
+                    delay = next_poll_delay(poll_failures, consume_retry_after())
+                    # Empurra last_poll pra frente: o próximo poll só vence
+                    # depois de ``delay`` (e não a cada TICK de 5 s).
+                    last_poll = time.time() + (delay - POLL_INTERVAL)
+                    log(f"No usable config dir this cycle (próximo poll em {int(delay)}s)")
                     # Only surface the actionable "token expired" error when there
                     # is genuinely no token anywhere — a None payload can also mean
                     # a transient network/API failure, which must not toast.
@@ -1525,6 +1573,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                             tray_state.set_connected(time.time())
                 elif await session.write_payload(payload):
                     last_poll = time.time()
+                    poll_failures = 0
                     used_successfully = True
                     cached_payload = payload
                     if tray_state is not None:
@@ -1546,6 +1595,11 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         cached_payload["mi"] = mi
                     if await session.write_payload(cached_payload) and tray_state is not None:
                         tray_state.set_connected(time.time())
+            else:
+                # Sem payload em cache e poll ainda não vencido: nada consome o
+                # evento, e um media_dirty setado faria o wait() abaixo voltar
+                # na hora (laço apertado sem o sleep de TICK).
+                session.media_dirty.clear()
 
             # Album art follows the track: whenever the (title, artist) pair
             # changes, push the new cover (or a clear frame). On failure the key

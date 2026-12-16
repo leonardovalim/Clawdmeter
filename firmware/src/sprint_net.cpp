@@ -38,6 +38,14 @@ static UsageData s_bd{};           // only bd_* fields are populated
 static uint32_t s_last_ok = 0;
 static bool s_have = false;
 static uint32_t s_last_fetch = 0;
+// Fetch roda numa task própria (o handshake TLS pode passar dos 12 s do TWDT do
+// loop). A task só escreve em s_task_bd/s_task_result; quem aplica em s_bd é o
+// sprint_net_tick(), no loop, então s_bd nunca é escrito por duas tasks.
+static volatile bool s_fetching = false;
+static volatile uint8_t s_task_result = 0;   // 0 nada, 1 ok, 2 falhou
+static UsageData s_task_bd{};
+static char s_task_tok[80] = "";
+static const uint32_t POST_WAKE_FETCH_DELAY_MS = 10000UL;   // dá tempo ao toque pós-wake
 static bool s_from_portal = false;   // creds vieram do portal local → autoritativas
 
 static void load_creds() {
@@ -91,16 +99,16 @@ void sprint_net_provision(const char* ssid, const char* pw, const char* tok) {
 }
 
 // Parse the {sn,td,dg,dn,tt,bi,ba} object into s_bd.bd_* — mirrors main.cpp:152-184.
-static bool parse_bd(const String& body) {
+static bool parse_bd(const String& body, UsageData& out) {
     JsonDocument doc;
     if (deserializeJson(doc, body)) return false;
     JsonObject bd = doc.as<JsonObject>();
     if (bd.isNull()) return false;
-    s_bd.bd_todo  = bd["td"] | 0;
-    s_bd.bd_doing = bd["dg"] | 0;
-    s_bd.bd_done  = bd["dn"] | 0;
-    s_bd.bd_total = bd["tt"] | 0;
-    strlcpy(s_bd.bd_name, bd["sn"] | "", sizeof(s_bd.bd_name));
+    out.bd_todo  = bd["td"] | 0;
+    out.bd_doing = bd["dg"] | 0;
+    out.bd_done  = bd["dn"] | 0;
+    out.bd_total = bd["tt"] | 0;
+    strlcpy(out.bd_name, bd["sn"] | "", sizeof(out.bd_name));
     // bd_max é o teto do eixo Y do burndown. O caminho BLE (main.cpp:167-175)
     // calcula max sobre ideal E actual — se o "actual" ultrapassa o "ideal"
     // (scope creep no sprint), o gráfico ainda cabe. Espelha essa lógica aqui
@@ -113,21 +121,21 @@ static bool parse_bd(const String& body) {
         if (n >= BD_MAX_DAYS) break;
         int iv = v | 0;
         if (iv < 0) iv = 0;
-        s_bd.bd_ideal[n] = (uint8_t)iv;
+        out.bd_ideal[n] = (uint8_t)iv;
         if (iv > mx) mx = (uint8_t)iv;
         int av = n < ba.size() ? (ba[n] | -1) : -1;
-        s_bd.bd_actual[n] = (int16_t)av;
+        out.bd_actual[n] = (int16_t)av;
         if (av > mx) mx = (uint8_t)av;
         n++;
     }
-    s_bd.bd_days = n;
-    s_bd.bd_max  = mx;
-    s_bd.has_burndown = (n > 0);
-    return s_bd.has_burndown;
+    out.bd_days = n;
+    out.bd_max  = mx;
+    out.has_burndown = (n > 0);
+    return out.has_burndown;
 }
 
-static void fetch_now() {
-    if (WiFi.status() != WL_CONNECTED || !s_tok[0]) return;
+static void fetch_task(void*) {
+    if (WiFi.status() != WL_CONNECTED || !s_task_tok[0]) { s_task_result = 2; s_fetching = false; vTaskDelete(NULL); return; }
 
     // Route mbedTLS's allocations to PSRAM (see tls_calloc_psram). Global +
     // idempotent, so install once on the first fetch.
@@ -154,26 +162,41 @@ static void fetch_now() {
     // sprint. Follow-up: voltar pra setCACert quando dimensionar mbedTLS
     // pra alocar em PSRAM.
     client.setInsecure();
+    client.setHandshakeTimeout(8);   // s (padrão do core: 120 s)
     HTTPClient http;
-    if (!http.begin(client, SPRINT_URL)) return;
-    http.addHeader("Authorization", String("Bearer ") + s_tok);
+    http.setConnectTimeout(5000);
+    if (!http.begin(client, SPRINT_URL)) { s_task_result = 2; s_fetching = false; vTaskDelete(NULL); return; }
+    http.addHeader("Authorization", String("Bearer ") + s_task_tok);
     http.setTimeout(8000);
     int code = http.GET();
     Serial.printf("sprint_net: fetch post-heap free=%u (code=%d)\n",
                   (unsigned)ESP.getFreeHeap(), code);
     if (code == 200) {
-        if (parse_bd(http.getString())) {
-            s_have = true;
-            s_last_ok = millis();
+        if (parse_bd(http.getString(), s_task_bd)) {
+            s_task_result = 1;
             Serial.printf("sprint_net: fetch 200 OK (%s, %u/%u/%u/%u)\n",
-                s_bd.bd_name, s_bd.bd_todo, s_bd.bd_doing, s_bd.bd_done, s_bd.bd_total);
+                s_task_bd.bd_name, s_task_bd.bd_todo, s_task_bd.bd_doing, s_task_bd.bd_done, s_task_bd.bd_total);
         } else {
+            s_task_result = 2;
             Serial.println("sprint_net: fetch 200 mas parse_bd falhou");
         }
     } else {
+        s_task_result = 2;
         Serial.printf("sprint_net: HTTP %d\n", code);
     }
     http.end();
+    s_fetching = false;
+    vTaskDelete(NULL);
+}
+
+static void fetch_start() {
+    if (s_fetching || WiFi.status() != WL_CONNECTED || !s_tok[0]) return;
+    strlcpy(s_task_tok, s_tok, sizeof(s_task_tok));   // cópia: forget/provision não mexem no token em uso
+    s_fetching = true;
+    if (xTaskCreatePinnedToCore(fetch_task, "sprintfetch", 12288, NULL, 1, NULL, 0) != pdPASS) {
+        s_fetching = false;
+        Serial.println("sprint_net: sem memória pra task de fetch");
+    }
 }
 
 void sprint_net_init(void) {
@@ -184,11 +207,19 @@ void sprint_net_init(void) {
 
 void sprint_net_tick(void) {
     if (!s_ssid[0]) return;
+    if (s_task_result != 0) {
+        if (s_task_result == 1 && s_tok[0]) {   // creds apagadas no meio do fetch → descarta
+            s_bd = s_task_bd;
+            s_have = true;
+            s_last_ok = millis();
+        }
+        s_task_result = 0;
+    }
     uint32_t now = millis();
     if (WiFi.status() == WL_CONNECTED &&
         (s_last_fetch == 0 || now - s_last_fetch >= FETCH_INTERVAL_MS)) {
-        s_last_fetch = now;
-        fetch_now();
+        s_last_fetch = now ? now : 1;
+        fetch_start();
     }
 }
 
@@ -233,7 +264,8 @@ void sprint_net_sleep_prepare(void) {
     // Derruba o STA pro rádio não ficar associado durante o light-sleep.
     // Creds continuam em RAM/NVS — o wake re-associa.
     if (s_ssid[0]) {
-        WiFi.disconnect(true);
+        WiFi.disconnect(true);   // um fetch em andamento falha na hora
+        for (int i = 0; i < 150 && s_fetching; i++) delay(20);   // espera a task sair (≤3 s)
         WiFi.mode(WIFI_OFF);
     }
 }
@@ -242,7 +274,10 @@ void sprint_net_sleep_wake(void) {
     if (!s_ssid[0]) return;
     WiFi.mode(WIFI_STA);
     WiFi.begin(s_ssid, s_pw);
-    s_last_fetch = 0;   // sprint_net_tick fetcha assim que WL_CONNECTED
+    // Antes zerava s_last_fetch: um fetch TLS disparava assim que o WiFi
+    // conectava, em cima do primeiro toque pós-wake. Agora espera 10 s.
+    uint32_t t = millis() - FETCH_INTERVAL_MS + POST_WAKE_FETCH_DELAY_MS;
+    s_last_fetch = t ? t : 1;
 }
 
 bool sprint_net_get(UsageData* out) {

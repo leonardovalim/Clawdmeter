@@ -367,6 +367,9 @@ static lv_obj_t* make_bar(lv_obj_t* parent, int x, int y, int w, int h) {
     lv_obj_set_style_bg_color(bar, COL_GREEN, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_radius(bar, 6, LV_PART_INDICATOR);
+    // lv_bar é CLICKABLE por padrão e engolia o toque: sem BUBBLE o clique não
+    // chegava ao global_click_cb do container (toque sobre a barra = nada).
+    lv_obj_add_flag(bar, LV_OBJ_FLAG_EVENT_BUBBLE);
     return bar;
 }
 
@@ -571,6 +574,7 @@ static void heatmap_build(Heatmap* hm, lv_obj_t* parent, int y, int h) {
         lv_obj_set_style_radius(bg, 2, 0);
         lv_obj_set_style_pad_all(bg, 0, 0);
         lv_obj_clear_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(bg, LV_OBJ_FLAG_EVENT_BUBBLE);   // toque no heatmap alterna a tela
 
         hm->fill[i] = lv_obj_create(bg);
         lv_obj_set_size(hm->fill[i], bar_w - 2, 0);
@@ -580,6 +584,7 @@ static void heatmap_build(Heatmap* hm, lv_obj_t* parent, int y, int h) {
         lv_obj_set_style_border_width(hm->fill[i], 0, 0);
         lv_obj_set_style_radius(hm->fill[i], 2, 0);
         lv_obj_clear_flag(hm->fill[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(hm->fill[i], LV_OBJ_FLAG_EVENT_BUBBLE);
     }
 }
 
@@ -1048,6 +1053,7 @@ static void init_burndown_screen(lv_obj_t* scr) {
     lv_obj_align(chart_bd, LV_ALIGN_TOP_MID, 0, 120);
     lv_chart_set_type(chart_bd, LV_CHART_TYPE_LINE);
     lv_chart_set_update_mode(chart_bd, LV_CHART_UPDATE_MODE_SHIFT);
+    lv_obj_add_flag(chart_bd, LV_OBJ_FLAG_EVENT_BUBBLE);   // toque no gráfico alterna a tela
     lv_chart_set_div_line_count(chart_bd, 4, 0);
     lv_obj_set_style_bg_color(chart_bd, COL_BAR_BG, 0);
     lv_obj_set_style_bg_opa(chart_bd, LV_OPA_COVER, 0);

@@ -306,6 +306,14 @@ static void print_status(void) {
     Serial.printf("reset reason: %s\n", reset_reason_str(esp_reset_reason()));
     Serial.printf("uptime_ms: %lu\n", (unsigned long)millis());
     Serial.printf("free heap: %u bytes\n", (unsigned)esp_get_free_heap_size());
+    // Pool interno do LVGL: com LV_ASSERT_MALLOC o esgotamento vira while(1) e o
+    // watchdog reinicia. Se used_pct ficar perto de 100 depois de passar pelas
+    // telas (ex.: confete), é hora de aumentar LV_MEM_SIZE.
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    Serial.printf("lvgl pool: %u%% usado (livre %u de %u bytes, maior bloco %u, frag %u%%)\n",
+                  (unsigned)mon.used_pct, (unsigned)mon.free_size, (unsigned)mon.total_size,
+                  (unsigned)mon.free_biggest_size, (unsigned)mon.frag_pct);
 }
 
 static void check_serial_cmd() {

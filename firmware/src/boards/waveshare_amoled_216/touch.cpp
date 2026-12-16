@@ -65,8 +65,12 @@ static void unrotate_touch(uint16_t* x, uint16_t* y) {
 // uma vez (getPoint devolve 0 em silêncio), o toque morreria pra sempre. Por
 // isso lê também quando o INT está em LOW, e recupera o barramento depois de
 // falhas seguidas.
-#define TOUCH_I2C_RECOVER_AFTER 3
-static uint8_t touch_fail_count = 0;
+#define TOUCH_I2C_RECOVER_AFTER   3       // leituras seguidas sem dado com INT em LOW
+#define TOUCH_I2C_RECOVER_MIN_MS  10000   // intervalo mínimo entre recuperações
+#define TOUCH_LOW_RETRY_PAUSE_MS  1000    // pausa nas leituras por INT em LOW após falhar
+static uint8_t  touch_fail_count = 0;
+static uint32_t touch_last_recover_ms = 0;
+static uint32_t touch_next_low_poll_ms = 0;   // só limita as leituras puxadas pelo INT em LOW
 
 static void touch_i2c_recover(void) {
     Serial.println("touch: INT preso em LOW com I2C sem resposta — recuperando barramento");
@@ -75,15 +79,26 @@ static void touch_i2c_recover(void) {
 }
 
 void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed) {
+    const uint32_t now = millis();
     const bool int_low = (digitalRead(TP_INT) == LOW);
-    if (touch_data_ready || int_low) {
+    // Leitura por INT em LOW (sem borda do ISR) respeita a pausa: um controlador
+    // que fica em LOW sem dado não pode virar I2C a cada leitura do LVGL.
+    const bool poll_low = int_low && (int32_t)(now - touch_next_low_poll_ms) >= 0;
+    if (touch_data_ready || poll_low) {
         touch_data_ready = false;   // zera ANTES de ler: borda durante o getPoint não se perde
         int16_t tx[5], ty[5];
         uint8_t n = touch.getPoint(tx, ty, touch.getSupportTouchPoint());
         if (n == 0 && int_low) {
             if (++touch_fail_count >= TOUCH_I2C_RECOVER_AFTER) {
                 touch_fail_count = 0;
-                touch_i2c_recover();
+                touch_next_low_poll_ms = now + TOUCH_LOW_RETRY_PAUSE_MS;
+                // Wire.end/begin só reinicia o periférico do ESP: não reseta o
+                // CST9220 nem libera um escravo segurando SDA. Por isso é raro
+                // (≥ 10 s entre tentativas) e não substitui o diagnóstico.
+                if (now - touch_last_recover_ms >= TOUCH_I2C_RECOVER_MIN_MS) {
+                    touch_last_recover_ms = now;
+                    touch_i2c_recover();
+                }
             }
         } else {
             touch_fail_count = 0;

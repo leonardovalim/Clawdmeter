@@ -11,6 +11,7 @@
 #include <ArduinoJson.h>
 #include <mbedtls/platform.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
 #include "letsencrypt_ca.h"
 #include "sprint_net.h"
 
@@ -134,8 +135,12 @@ static bool parse_bd(const String& body, UsageData& out) {
     return out.has_burndown;
 }
 
-static void fetch_task(void*) {
-    if (WiFi.status() != WL_CONNECTED || !s_task_tok[0]) { s_task_result = 2; s_fetching = false; vTaskDelete(NULL); return; }
+// Corpo do fetch. Retorna normalmente (e não via vTaskDelete) pra que os
+// destrutores de WiFiClientSecure/HTTPClient rodem: vTaskDelete(NULL) não
+// desenrola a stack C++, e esses objetos (contexto mbedTLS, Strings com o
+// Bearer token) vazavam a cada fetch.
+static void fetch_run(void) {
+    if (WiFi.status() != WL_CONNECTED || !s_task_tok[0]) { s_task_result = 2; return; }
 
     // Route mbedTLS's allocations to PSRAM (see tls_calloc_psram). Global +
     // idempotent, so install once on the first fetch.
@@ -165,7 +170,7 @@ static void fetch_task(void*) {
     client.setHandshakeTimeout(8);   // s (padrão do core: 120 s)
     HTTPClient http;
     http.setConnectTimeout(5000);
-    if (!http.begin(client, SPRINT_URL)) { s_task_result = 2; s_fetching = false; vTaskDelete(NULL); return; }
+    if (!http.begin(client, SPRINT_URL)) { s_task_result = 2; return; }
     http.addHeader("Authorization", String("Bearer ") + s_task_tok);
     http.setTimeout(8000);
     int code = http.GET();
@@ -185,7 +190,11 @@ static void fetch_task(void*) {
         Serial.printf("sprint_net: HTTP %d\n", code);
     }
     http.end();
-    s_fetching = false;
+}
+
+static void fetch_task(void*) {
+    fetch_run();               // client/http já destruídos aqui
+    s_fetching = false;        // depois de s_task_result (escrito em fetch_run)
     vTaskDelete(NULL);
 }
 
@@ -265,7 +274,10 @@ void sprint_net_sleep_prepare(void) {
     // Creds continuam em RAM/NVS — o wake re-associa.
     if (s_ssid[0]) {
         WiFi.disconnect(true);   // um fetch em andamento falha na hora
-        for (int i = 0; i < 150 && s_fetching; i++) delay(20);   // espera a task sair (≤3 s)
+        // Espera a task sair. O pior caso do fetch é ~21 s (conexão 5 s + handshake
+        // 8 s + leitura 8 s), mas com o STA derrubado ele falha bem antes; 10 s
+        // cobre isso e o TWDT (12 s) é alimentado a cada passo.
+        for (int i = 0; i < 500 && s_fetching; i++) { delay(20); esp_task_wdt_reset(); }
         WiFi.mode(WIFI_OFF);
     }
 }

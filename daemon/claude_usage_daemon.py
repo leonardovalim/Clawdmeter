@@ -92,6 +92,27 @@ def parse_retry_after(value: str | None) -> float | None:
     return secs if secs >= 0 else None
 
 
+def reconnect_delay(failures: int) -> float:
+    """Espera (s) antes de tentar reconectar depois de ``failures`` falhas seguidas.
+
+    Início rápido (1, 2, 4, 8, 10 s): após o sono o aparelho volta a anunciar e
+    queremos reconectar logo. Depois de 10 falhas seguidas (aparelho dormindo
+    ou longe), degrada pra 30 s e, depois de 30, pra 60 s — antes ficava em 10 s
+    pra sempre (~90 tentativas/hora, 30 mil falhas seguidas num trecho de 14 dias).
+    """
+    if failures <= 10:
+        return float(min(2 ** max(failures - 1, 0), 10))
+    return 30.0 if failures <= 30 else 60.0
+
+
+def should_log_failure(failures: int) -> bool:
+    """Loga a 1ª falha seguida e depois só a cada 20ª (o log chegou a 45 MB)."""
+    return failures == 1 or (failures > 1 and failures % 20 == 0)
+
+
+# Falhas de conexão seguidas (atualizado pelo laço principal, lido pelos logs).
+_conn_failures = 0
+
 # Último Retry-After visto numa falha de poll_api (consumido pelo loop).
 _last_retry_after: float | None = None
 
@@ -1494,7 +1515,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         # cached address and rescan.
         await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT)
     except (BleakError, asyncio.TimeoutError) as e:
-        log(f"Connection failed: {e}")
+        if should_log_failure(_conn_failures + 1):
+            log(f"Connection failed ({_conn_failures + 1}ª seguida): {e!r}")
         if sys.platform == "darwin" and _is_encryption_error(e):
             log("Encryption failed — likely a stale macOS bond; self-healing")
             if unpair_macos():
@@ -1506,7 +1528,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         return False
 
     if not client.is_connected:
-        log("Connection failed (no error but not connected)")
+        if should_log_failure(_conn_failures + 1):
+            log("Connection failed (no error but not connected)")
         return False
 
     log("Connected")
@@ -1669,7 +1692,7 @@ async def main(tray_state=None) -> None:
     log("=== Claude Usage Tracker Daemon (BLE, macOS) ===")
     log(f"Poll interval: {POLL_INTERVAL}s")
 
-    backoff = 1
+    global _conn_failures
     skip_addr: str | None = None  # macOS: a peripheral to skip for one cycle
     while not stop_event.is_set():
         # Apply any pending skip exactly once, then clear it so the next
@@ -1677,19 +1700,23 @@ async def main(tray_state=None) -> None:
         target = await discover_target(skip_addr=skip_addr)
         skip_addr = None
         if not target:
-            log(f"Device not found, retrying in {backoff}s...")
+            _conn_failures += 1
+            backoff = reconnect_delay(_conn_failures)
+            if should_log_failure(_conn_failures):
+                log(f"Device not found ({_conn_failures}ª seguida), retrying in {backoff:.0f}s...")
             if tray_state is not None:
                 tray_state.set_scanning()
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 10)  # cap curto: após o sono o device volta a anunciar e queremos reconectar rápido
             continue
 
         addr = target if isinstance(target, str) else target.address
         ok = await connect_and_run(target, stop_event, tray_state)
         if not ok:
+            _conn_failures += 1
+            backoff = reconnect_delay(_conn_failures)
             if tray_state is not None:
                 tray_state.set_scanning()
             if sys.platform == "darwin":
@@ -1703,9 +1730,8 @@ async def main(tray_state=None) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 10)  # cap curto: após o sono o device volta a anunciar e queremos reconectar rápido
         else:
-            backoff = 1
+            _conn_failures = 0
 
 
 if __name__ == "__main__":

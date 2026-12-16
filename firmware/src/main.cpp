@@ -319,6 +319,15 @@ static void check_serial_cmd() {
             else if (strcmp(cmd_buf, "ble") == 0)   ble_debug_status();
             else if (strcmp(cmd_buf, "portal") == 0) wifi_portal_start(true);
             else if (strcmp(cmd_buf, "status") == 0) print_status();
+#ifdef DIAG_SLEEP
+            else if (strcmp(cmd_buf, "touchdbg") == 0) {
+                print_status();
+                idle_debug_print();
+                sleep_diag_print();
+                power_hal_debug();
+                touch_hal_debug();
+            }
+#endif
             cmd_pos = 0;
         } else if (cmd_pos < CMD_BUF_SIZE - 1) {
             cmd_buf[cmd_pos++] = c;
@@ -480,6 +489,9 @@ void loop() {
     // Recomputed every loop() (not just on fresh BLE data) so the stale side
     // of the ramp keeps sliding even while disconnected or between polls.
     if (usage.valid) idle_set_timeout_ms(compute_idle_timeout_ms(millis()));
+#ifdef DIAG_SLEEP
+    sleep_diag_poll();
+#endif
     idle_tick();
     sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
     lv_timer_handler();

@@ -58,7 +58,22 @@ void idle_note_activity(void) {
     state = STATE_FADING_IN;
 }
 
+#ifdef DIAG_SLEEP
+static uint32_t dbg_consumed = 0, dbg_consume_calls = 0;
+void idle_debug_print(void) {
+    static const char* n[] = {"AWAKE", "FADING_OUT", "ASLEEP", "FADING_IN"};
+    Serial.printf("idle: state=%s age_ms=%lu timeout_ms=%lu consume_calls=%lu consumed=%lu\n",
+                  n[state], (unsigned long)(millis() - last_activity_ms),
+                  (unsigned long)timeout_ms, (unsigned long)dbg_consume_calls,
+                  (unsigned long)dbg_consumed);
+}
+#endif
+
 bool idle_consume_wake_press(void) {
+#ifdef DIAG_SLEEP
+    dbg_consume_calls++;
+    if (state != STATE_AWAKE) dbg_consumed++;
+#endif
     if (state == STATE_ASLEEP || state == STATE_FADING_OUT) {
         uint32_t now = millis();
         last_activity_ms = now;
@@ -74,6 +89,10 @@ bool idle_consume_wake_press(void) {
     }
     last_activity_ms = millis();
     return false;
+}
+
+bool idle_is_dark(void) {
+    return state == STATE_ASLEEP;
 }
 
 bool idle_is_asleep(void) {

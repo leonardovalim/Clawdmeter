@@ -600,6 +600,15 @@ void ble_send_telemetry(int battery_pct, int screen_id, bool charging,
     }
 }
 
+#ifdef DIAG_SLEEP
+void ble_send_diag(const char* json) {
+    if (state == BLE_STATE_CONNECTED && tx_char) {
+        tx_char->setValue((uint8_t*)json, strlen(json));
+        tx_char->notify();
+    }
+}
+#endif
+
 void ble_set_battery_level(int pct) {
     if (!hid_dev || pct < 0) return;
     if (pct > 100) pct = 100;

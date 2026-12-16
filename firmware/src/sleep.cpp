@@ -34,6 +34,31 @@ bool sleep_take_reset_chimed(void) {
     return fresh;
 }
 
+#ifdef DIAG_SLEEP
+// DIAG: breadcrumbs em RTC_NOINIT (sobrevivem a reboot por WDT/panic) — a
+// última etapa do ciclo sleep/wake diz ONDE travou quando o loop não volta.
+#include <esp_attr.h>
+#include <string.h>
+struct Crumb { uint32_t magic, stage, stage_ms, enters, wakes_gpio, wakes_timer, wakes_other; };
+static RTC_NOINIT_ATTR Crumb crumb;
+static void crumb_set(uint32_t st) {
+    if (crumb.magic != 0xC0FFEE42) { memset(&crumb, 0, sizeof(crumb)); crumb.magic = 0xC0FFEE42; }
+    crumb.stage = st; crumb.stage_ms = millis();
+}
+void sleep_diag_print(void) {
+    if (crumb.magic != 0xC0FFEE42) { Serial.println("sleep: crumbs vazios (1o boot)"); return; }
+    static const char* nm[] = {"-", "1 entrando", "2 pos-ble/wifi prepare", "3 em light-sleep",
+        "4 acordou", "5 pos-sprint_net_wake", "6 pos-ble_sleep_wake", "7 pos-touch_flush", "8 wake concluido"};
+    Serial.printf("sleep: ultima etapa=%s (em %lu ms do boot) enters=%lu wakes gpio=%lu timer=%lu outro=%lu\n",
+        crumb.stage < 9 ? nm[crumb.stage] : "?", (unsigned long)crumb.stage_ms,
+        (unsigned long)crumb.enters, (unsigned long)crumb.wakes_gpio,
+        (unsigned long)crumb.wakes_timer, (unsigned long)crumb.wakes_other);
+}
+#define CRUMB(n) crumb_set(n)
+#else
+#define CRUMB(n) ((void)0)
+#endif
+
 static void sleep_cycle(void) {
     while (true) {
         esp_task_wdt_reset();
@@ -56,7 +81,15 @@ static void sleep_cycle(void) {
             touch_hal_flush();
         }
         esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_POLL_MS * 1000ULL);
+        CRUMB(3);
         esp_light_sleep_start();
+        CRUMB(4);
+#ifdef DIAG_SLEEP
+        { esp_sleep_wakeup_cause_t c = esp_sleep_get_wakeup_cause();
+          if (c == ESP_SLEEP_WAKEUP_GPIO) crumb.wakes_gpio++;
+          else if (c == ESP_SLEEP_WAKEUP_TIMER) crumb.wakes_timer++;
+          else crumb.wakes_other++; }
+#endif
 
         if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
             Serial.println("sleep: wake por GPIO (toque/botão)");
@@ -88,9 +121,27 @@ static void sleep_cycle(void) {
     }
 }
 
+
+#ifdef DIAG_SLEEP
+// DIAG: tempos do último wake, enviados ao daemon por BLE (a serial USB some
+// no light-sleep, então não dá pra medir por lá). Removível junto com o flag.
+static struct { bool pending; uint32_t slept, wifi, ble, touch, wake_end; } dg;
+
+void sleep_diag_poll(void) {
+    if (!dg.pending || ble_get_state() != BLE_STATE_CONNECTED) return;
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+        "{\"dg\":1,\"slept\":%lu,\"wifi\":%lu,\"ble\":%lu,\"touch\":%lu,\"conn\":%lu}",
+        (unsigned long)dg.slept, (unsigned long)dg.wifi, (unsigned long)dg.ble,
+        (unsigned long)dg.touch, (unsigned long)(millis() - dg.wake_end));
+    ble_send_diag(buf);
+    dg.pending = false;
+}
+#endif
+
 void sleep_tick(void) {
     if (!board_caps().has_light_sleep) return;
-    if (!idle_is_asleep()) return;              // ainda acordado ou em fade
+    if (!idle_is_dark()) return;                // acordado ou ainda no fade-out: espera o painel apagar
     if (wifi_portal_active()) {
         // Portal aberto + idle expirado = ninguém usando a tela de setup.
         // Fecha o portal e prossegue — o WiFi volta a ser STA no wake.
@@ -100,10 +151,22 @@ void sleep_tick(void) {
 
     Serial.println("sleep: entrando em light-sleep");
     Serial.flush();
+    CRUMB(1);
+#ifdef DIAG_SLEEP
+    crumb.enters++;
+#endif
     ble_sleep_prepare();
     sprint_net_sleep_prepare();
+    CRUMB(2);
 
+#ifdef DIAG_SLEEP
+    uint32_t dg_enter = millis();
+#endif
     sleep_cycle();
+#ifdef DIAG_SLEEP
+    uint32_t dg0 = millis();
+    dg.slept = dg0 - dg_enter;
+#endif
 
     // Deliberately not fed here: this cleanup (BLE stack re-init, battery
     // notify, touch INT release) is expected to finish in milliseconds. If
@@ -111,7 +174,15 @@ void sleep_tick(void) {
     // has nothing resetting it and reboots with a backtrace instead of
     // leaving the board stuck until a manual power cycle.
     sprint_net_sleep_wake();
+    CRUMB(5);
+#ifdef DIAG_SLEEP
+    dg.wifi = millis() - dg0;
+#endif
     ble_sleep_wake();
+    CRUMB(6);
+#ifdef DIAG_SLEEP
+    dg.ble = millis() - dg0;
+#endif
     // ble_sleep_wake() re-roda ble_init(), que reseta o characteristic de
     // bateria pro placeholder de 100% — repõe o valor real na hora pra não
     // ficar preso em 100% até a próxima mudança de pct no loop principal.
@@ -121,6 +192,12 @@ void sleep_tick(void) {
     // gate em touch_data_ready pula a leitura exatamente no caso que importa
     // (toque durante o sono, ISR não rodou).
     touch_hal_flush();
+    CRUMB(7);
+#ifdef DIAG_SLEEP
+    dg.touch = millis() - dg0;
+    dg.wake_end = millis();
+    dg.pending = true;
+#endif
     if (reset_woke) {
         reset_woke = false;
         reset_armed = false;                 // um chime por deadline
@@ -130,4 +207,5 @@ void sleep_tick(void) {
     // Começa o fade-in. O press que acordou fica swallowed (semântica do
     // idle_consume_wake_press) — a ação normal dispara no segundo toque.
     idle_consume_wake_press();
+    CRUMB(8);
 }

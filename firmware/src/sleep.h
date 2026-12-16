@@ -25,3 +25,8 @@ void sleep_set_reset_deadline(bool armed, uint32_t deadline_ms);
 // true (uma vez) se o chime acabou de tocar pelo deadline — main.cpp usa pra
 // não tocar de novo quando o payload pós-wake confirmar o reset.
 bool sleep_take_reset_chimed(void);
+
+#ifdef DIAG_SLEEP
+void sleep_diag_poll(void);
+void sleep_diag_print(void);  // breadcrumbs (sobrevivem a reboot) + contadores de wake   // manda os tempos do último wake pelo BLE (1x)
+#endif

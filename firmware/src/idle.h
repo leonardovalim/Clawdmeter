@@ -28,3 +28,13 @@ bool idle_consume_wake_press(void);
 // sleeves, etc.). Callers use this to silently drop touch events while the
 // panel is dark.
 bool idle_is_asleep(void);
+
+// true só quando o fade-out terminou e o painel está de fato apagado
+// (STATE_ASLEEP). Diferente de idle_is_asleep(), que também vale durante o
+// fade-out: sleep_tick() usa esta pra só entrar em light-sleep com o brilho
+// já em 0 — dormir no meio do fade deixava o AMOLED aceso o sono inteiro.
+bool idle_is_dark(void);
+
+#ifdef DIAG_SLEEP
+void idle_debug_print(void);   // DIAG: estado, idade da última atividade, timeout efetivo
+#endif

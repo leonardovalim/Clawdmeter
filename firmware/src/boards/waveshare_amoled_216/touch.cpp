@@ -12,8 +12,16 @@ static volatile bool     touch_pressed = false;
 static volatile uint16_t touch_x = 0;
 static volatile uint16_t touch_y = 0;
 
+#ifdef DIAG_SLEEP
+#include <soc/gpio_struct.h>
+static volatile uint32_t isr_count = 0;
+#endif
+
 static void IRAM_ATTR touch_isr(void) {
     touch_data_ready = true;
+#ifdef DIAG_SLEEP
+    isr_count = isr_count + 1;
+#endif
 }
 
 void touch_hal_init(void) {
@@ -86,3 +94,35 @@ void touch_hal_flush(void) {
     touch_data_ready = false;
     touch_pressed = false;
 }
+
+#ifdef DIAG_SLEEP
+static void probe_i2c(const char* name, uint8_t addr) {
+    uint32_t t0 = micros();
+    Wire.beginTransmission(addr);
+    uint8_t rc = Wire.endTransmission();
+    Serial.printf("  i2c %-6s @0x%02X rc=%u (%lu us)\n", name, addr, rc,
+                  (unsigned long)(micros() - t0));
+}
+
+void touch_hal_debug(void) {
+    uint32_t v = GPIO.pin[TP_INT].val;
+    Serial.printf("touch: INT lvl=%d isr_count=%lu data_ready=%d pressed=%d\n",
+                  digitalRead(TP_INT), (unsigned long)isr_count,
+                  (int)touch_data_ready, (int)touch_pressed);
+    // int_type = bits 7..9 (0 off,1 rise,2 fall,3 any,4 low,5 high),
+    // wakeup_enable = bit 10, int_ena = bits 13..17
+    Serial.printf("touch: GPIO%d pin.val=0x%08lX int_type=%lu wakeup_en=%lu int_ena=0x%lX\n",
+                  TP_INT, (unsigned long)v, (unsigned long)((v >> 7) & 7),
+                  (unsigned long)((v >> 10) & 1), (unsigned long)((v >> 13) & 0x1F));
+    probe_i2c("AXP", AXP2101_ADDR);
+    probe_i2c("CST", CST9220_ADDR);
+    probe_i2c("IMU", 0x6B);
+    // Leitura real: se isso "revive" o toque, o problema é INT preso/ISR.
+    int16_t tx[5], ty[5];
+    uint32_t t0 = micros();
+    uint8_t n = touch.getPoint(tx, ty, touch.getSupportTouchPoint());
+    Serial.printf("touch: getPoint n=%u (%lu us) -> INT lvl=%d isr_count=%lu\n", n,
+                  (unsigned long)(micros() - t0), digitalRead(TP_INT),
+                  (unsigned long)isr_count);
+}
+#endif

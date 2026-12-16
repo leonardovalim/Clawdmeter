@@ -59,3 +59,7 @@ void ble_keyboard_release(void);
 void ble_media_play_pause(void);
 void ble_media_next_track(void);
 void ble_media_prev_track(void);
+
+#ifdef DIAG_SLEEP
+void ble_send_diag(const char* json);
+#endif

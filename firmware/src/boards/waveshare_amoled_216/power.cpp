@@ -14,6 +14,9 @@
 #define PWR_POLL_MS      50
 
 static XPowersPMU pmu;
+#ifdef DIAG_SLEEP
+static uint32_t dbg_polls = 0, dbg_last_poll_ms = 0;
+#endif
 
 static int      cached_pct        = -1;
 static bool     cached_charging   = false;
@@ -66,6 +69,9 @@ void power_hal_tick(void) {
     if (now - last_pwr_ms >= PWR_POLL_MS) {
         last_pwr_ms = now;
         pmu.getIrqStatus();
+#ifdef DIAG_SLEEP
+        dbg_polls++; dbg_last_poll_ms = now;
+#endif
         if (pmu.isPekeyShortPressIrq())    pwr_pressed_flag  = true;
         if (pmu.isPekeyLongPressIrq())     pwr_long_flag     = true;
         if (pmu.isPekeyPositiveIrq())      pwr_released_flag = true;
@@ -91,3 +97,18 @@ bool power_hal_pwr_released(void) {
     if (pwr_released_flag) { pwr_released_flag = false; return true; }
     return false;
 }
+
+#ifdef DIAG_SLEEP
+void power_hal_debug(void) {
+    Serial.printf("power: polls=%lu last_poll=%lu ms  now=%lu flags short=%d long=%d rel=%d vbus=%d\n",
+                  (unsigned long)dbg_polls, (unsigned long)dbg_last_poll_ms,
+                  (unsigned long)millis(), pwr_pressed_flag, pwr_long_flag,
+                  pwr_released_flag, (int)cached_vbus);
+    uint32_t t0 = micros();
+    uint32_t irq = pmu.getIrqStatus();
+    Serial.printf("power: IRQ cru=0x%08lX (%lu us) pekey short=%d long=%d pos=%d\n",
+                  (unsigned long)irq, (unsigned long)(micros() - t0),
+                  (int)pmu.isPekeyShortPressIrq(), (int)pmu.isPekeyLongPressIrq(),
+                  (int)pmu.isPekeyPositiveIrq());
+}
+#endif

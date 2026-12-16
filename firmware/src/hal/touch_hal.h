@@ -21,3 +21,9 @@ void touch_hal_read(uint16_t* x, uint16_t* y, bool* pressed);
 // dropped INT while the ISR couldn't run, so touch_data_ready was never set
 // and touch_hal_read()'s gate would skip the read forever.
 void touch_hal_flush(void);
+
+#ifdef DIAG_SLEEP
+// DIAG: imprime nível do INT, config do pino (tipo de IRQ/wake), contador do
+// ISR, sondas I2C e o resultado de uma leitura real do controlador.
+void touch_hal_debug(void);
+#endif

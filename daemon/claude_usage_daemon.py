@@ -1204,6 +1204,12 @@ class Session:
             log("Device NACKed our last write "
                 "(firmware rejected it — link not encrypted?)")
             return
+        if isinstance(msg, dict) and msg.get("dg"):
+            # Tempos do último wake (build DIAG_SLEEP do firmware).
+            log(f"DIAG wake: dormiu {msg.get('slept')}ms | cleanup wifi={msg.get('wifi')}ms "
+                f"ble={msg.get('ble')}ms touch={msg.get('touch')}ms | "
+                f"conectou {msg.get('conn')}ms após o wake")
+            return
         self.latest_telemetry = msg
         if self.tray_state is not None:
             self.tray_state.set_device_status(msg.get("bat"), msg.get("chg"))

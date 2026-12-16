@@ -13,8 +13,9 @@
 # To disable autostart later: right-click the tray icon -> uncheck "Start at login"
 # Or remove manually: reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Clawdmeter /f
 #
-# Security: this script downloads nothing from the internet. It installs only
-# the packages listed in the in-repo daemon\requirements-windows.txt.
+# Security: this script downloads no binaries or scripts of its own. pip fetches
+# (from PyPI, unpinned/unhashed) only the packages listed in the in-repo
+# daemon\requirements-windows.txt, so it does need internet while installing.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"

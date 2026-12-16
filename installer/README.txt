@@ -5,7 +5,8 @@ Esta pasta carrega tudo que uma máquina nova precisa para rodar o daemon do
 Clawdmeter (o programa que lê seu uso do Claude Code e envia pro dispositivo
 por Bluetooth). É autossuficiente: copie a pasta inteira para o computador
 (pendrive, nuvem, AirDrop, o que for) e rode o instalador do seu sistema.
-Não precisa de internet nem de clonar o repositório.
+Não precisa clonar o repositório. Precisa de internet só durante a instalação
+(o pip baixa as dependências Python listadas em daemon/requirements-*.txt).
 
 IMPORTANTE: copie a pasta para o disco local antes de rodar — o instalador
 cria um ambiente Python (venv) que precisa viver no disco, não num pendrive.

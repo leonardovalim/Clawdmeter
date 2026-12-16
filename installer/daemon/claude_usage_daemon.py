@@ -60,7 +60,95 @@ PROV_CHAR_UUID = "4c41555a-4465-7669-6365-000000000005"
 
 POLL_INTERVAL = 60
 TICK = 5
+POLL_BACKOFF_MAX = 600      # teto do backoff exponencial do poll (s)
+RETRY_AFTER_MAX = 3600      # teto aceito pra um Retry-After do servidor (s)
+
+
+def next_poll_delay(failures: int, retry_after: float | None = None) -> float:
+    """Segundos até o próximo poll da API depois de ``failures`` falhas seguidas.
+
+    Sem falhas: POLL_INTERVAL. Com falhas: dobra a cada falha (60, 120, 240…)
+    até POLL_BACKOFF_MAX. Um Retry-After do servidor vale mesmo acima desse
+    teto (até RETRY_AFTER_MAX). Antes, ``last_poll`` só avançava com sucesso e
+    uma falha repetia o poll a cada TICK de 5 s.
+    """
+    if failures <= 0:
+        delay = float(POLL_INTERVAL)
+    else:
+        delay = float(min(POLL_INTERVAL * (2 ** (failures - 1)), POLL_BACKOFF_MAX))
+    if retry_after is not None:
+        delay = max(delay, min(float(retry_after), float(RETRY_AFTER_MAX)))
+    return delay
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After em segundos; datas HTTP e valores inválidos/negativos → None."""
+    if value is None:
+        return None
+    try:
+        secs = float(value)
+    except (TypeError, ValueError):
+        return None
+    return secs if secs >= 0 else None
+
+
+def reconnect_delay(failures: int) -> float:
+    """Espera (s) antes de tentar reconectar depois de ``failures`` falhas seguidas.
+
+    Início rápido (1, 2, 4, 8, 10 s): após o sono o aparelho volta a anunciar e
+    queremos reconectar logo. Depois de 10 falhas seguidas (aparelho dormindo
+    ou longe), degrada pra 30 s e, depois de 30, pra 60 s — antes ficava em 10 s
+    pra sempre (~90 tentativas/hora, 30 mil falhas seguidas num trecho de 14 dias).
+    """
+    if failures <= 10:
+        return float(min(2 ** max(failures - 1, 0), 10))
+    return 30.0 if failures <= 30 else 60.0
+
+
+# O firmware considera o dado vivo por 90 s (DATA_FRESH_MS); durante o backoff do
+# poll o payload em cache é reenviado nesse intervalo pra tela não cair em "No data".
+KEEPALIVE_INTERVAL = POLL_INTERVAL
+
+
+def keepalive_due(now: float, last_send: float) -> bool:
+    return now - last_send >= KEEPALIVE_INTERVAL
+
+
+def next_conn_failures(current: int, session_connected: bool) -> int:
+    """Uma sessão que chegou a conectar (mesmo com polls falhando, ex.: token
+    expirado) não é falha de conexão: zera. Só conexão que não abriu soma."""
+    return 0 if session_connected else current + 1
+
+
+def should_log_failure(failures: int) -> bool:
+    """Loga a 1ª falha seguida e depois só a cada 20ª (o log chegou a 45 MB)."""
+    return failures == 1 or (failures > 1 and failures % 20 == 0)
+
+
+# Falhas de conexão seguidas (atualizado pelo laço principal, lido pelos logs).
+_conn_failures = 0
+# True se connect_and_run chegou a conectar nesta tentativa (mesmo que depois
+# a sessão termine "sem sucesso" por falha de poll).
+_session_connected = False
+
+# Último Retry-After visto numa falha de poll_api (consumido pelo loop).
+_last_retry_after: float | None = None
+
+
+def consume_retry_after() -> float | None:
+    global _last_retry_after
+    value, _last_retry_after = _last_retry_after, None
+    return value
 CONNECT_TIMEOUT = 20.0
+# A GATT write whose ATT response never arrives (half-open link: the ESP32 tore
+# NimBLE down mid-write, e.g. entering light-sleep, while CoreBluetooth still
+# believes the peripheral is connected) would otherwise await forever. The poll
+# loop is serialized on that await, so the daemon stops polling, never
+# re-evaluates `client.is_connected`, and the tray keeps reporting "connected"
+# while the device's 90s freshness clock expires into "No data". Same
+# unbounded-await hazard already bounded for start_notify below.
+WRITE_TIMEOUT = 10.0
+DISCONNECT_TIMEOUT = 5.0
 
 # macOS: token lives in Keychain (service "Claude Code-credentials").
 # Linux: token lives in ~/.claude/.credentials.json.
@@ -414,8 +502,30 @@ def write_chime_setting(value: str) -> None:
     else:
         lines.append(f"chime = {value}")
 
+    _write_config_atomic("\n".join(lines) + "\n")
+
+
+def _write_config_atomic(text: str) -> None:
+    """Grava CONFIG_FILE de forma atômica e com modo 0600.
+
+    O arquivo guarda asana_token, wifi_password e device_token (era 0644, legível
+    por qualquer usuário local) e o daemon o relê a cada poll: write_text() trunca
+    antes de escrever, então uma leitura no meio via um arquivo vazio e voltava
+    aos defaults. Escreve num temporário 0600 no mesmo diretório e troca com
+    os.replace() (atômico no mesmo filesystem).
+    """
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text("\n".join(lines) + "\n")
+    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=CONFIG_FILE.parent)  # mkstemp já cria 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, CONFIG_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_clock_setting() -> str:
@@ -778,9 +888,18 @@ async def _fetch_album_art_rgb565() -> bytes | None:
 
 async def _send_album_art(client, art: bytes | None) -> bool:
     """Stream a cover (or a clear frame for None) to the device. True on success."""
+    # Every write here is bounded for the same reason as write_payload: these
+    # run inside the poll loop, so one unanswered ATT write on a half-open link
+    # would wedge usage polling too (see WRITE_TIMEOUT).
+    async def _write(value: bytes) -> None:
+        await asyncio.wait_for(
+            client.write_gatt_char(RX_CHAR_UUID, value, response=True),
+            timeout=WRITE_TIMEOUT,
+        )
+
     try:
         if art is None:
-            await client.write_gatt_char(RX_CHAR_UUID, b"CA\xff\x00", response=True)
+            await _write(b"CA\xff\x00")
             return True
         # Chunk to the negotiated MTU (ATT header 3 + our frame header 4). The
         # floor of 96 keeps chunk_idx comfortably inside one byte.
@@ -790,12 +909,15 @@ async def _send_album_art(client, art: bytes | None) -> bool:
         for idx in range(total):
             part = art[idx * chunk:(idx + 1) * chunk]
             flags = 1 if idx == total - 1 else 0
-            await client.write_gatt_char(
-                RX_CHAR_UUID, bytes((0x43, 0x41, idx, flags)) + part, response=True
-            )
+            await _write(bytes((0x43, 0x41, idx, flags)) + part)
         return True
     except (BleakError, OSError, AssertionError) as e:
         log(f"Album art send failed: {e}")
+        return False
+    except asyncio.TimeoutError:
+        # The next usage poll hits the same dead link and retires it there
+        # (write_payload → kill_link); nothing to tear down from here.
+        log(f"Album art send timed out after {WRITE_TIMEOUT:g}s")
         return False
 
 
@@ -996,6 +1118,8 @@ async def poll_api(token: str) -> dict | None:
             # fall through to the header-parsing code below
         else:
             log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
+            global _last_retry_after
+            _last_retry_after = parse_retry_after(resp.headers.get("retry-after"))
             return None
 
     def hdr(name: str, default: str = "0") -> str:
@@ -1153,13 +1277,18 @@ async def poll_active_payload(selector: PlanSelector = _SELECTOR,
 
 
 class Session:
-    def __init__(self, client: BleakClient) -> None:
+    def __init__(self, client: BleakClient, tray_state=None) -> None:
         self.client = client
+        self.tray_state = tray_state
         self.refresh_requested = asyncio.Event()
         # Set after a transport command lands, so the poll loop wakes at once
         # and pushes the new track/state instead of waiting out the 5s TICK.
         self.media_dirty = asyncio.Event()
         self._loop = asyncio.get_running_loop()
+        # Set when a bounded GATT operation times out: the link is half-open,
+        # so the poll loop must abandon this session and reconnect instead of
+        # spinning against a peripheral that never answers.
+        self.link_dead = False
         # Latest device telemetry (battery %, screen id, charging flag) —
         # refreshed by TX_CHAR notifications and injected into each payload
         # before logging so the usage report shows battery-per-screen.
@@ -1168,9 +1297,25 @@ class Session:
     def _on_telemetry(self, _char, data: bytearray) -> None:
         """Parse device telemetry JSON: {"bat":85,"sc":1,"chg":0}."""
         try:
-            self.latest_telemetry = json.loads(data.decode())
+            msg = json.loads(data.decode())
         except (json.JSONDecodeError, UnicodeDecodeError):
-            pass
+            return
+        # The firmware NACKs a rejected write (unencrypted link, bad JSON)
+        # with {"err":true} on this same characteristic. Surface it — without
+        # this, a dropped write looks identical to a delivered one in the log.
+        if isinstance(msg, dict) and msg.get("err"):
+            log("Device NACKed our last write "
+                "(firmware rejected it — link not encrypted?)")
+            return
+        if isinstance(msg, dict) and msg.get("dg"):
+            # Tempos do último wake (build DIAG_SLEEP do firmware).
+            log(f"DIAG wake: dormiu {msg.get('slept')}ms | cleanup wifi={msg.get('wifi')}ms "
+                f"ble={msg.get('ble')}ms touch={msg.get('touch')}ms | "
+                f"conectou {msg.get('conn')}ms após o wake")
+            return
+        self.latest_telemetry = msg
+        if self.tray_state is not None:
+            self.tray_state.set_device_status(msg.get("bat"), msg.get("chg"))
 
     def _on_refresh(self, _char, data: bytearray) -> None:
         # REQ_CHAR carries a one-byte opcode: 0x01 = refresh, 0x1x = transport.
@@ -1230,13 +1375,44 @@ class Session:
 
     async def write_payload(self, payload: dict) -> bool:
         data = json.dumps(payload, separators=(",", ":")).encode()
-        log(f"Sending: {data.decode()}")
         try:
-            await self.client.write_gatt_char(RX_CHAR_UUID, data, response=False)
-            return True
-        except BleakError as e:
-            log(f"Write failed: {e}")
+            # response=True waits for the ATT write response, so a failed
+            # write raises instead of being logged as sent. App-layer
+            # rejections (e.g. unencrypted link) still succeed at ATT —
+            # those come back as {"err":true} on TX_CHAR, see _on_telemetry.
+            # Bounded because that response never arrives on a half-open link
+            # (see WRITE_TIMEOUT) and an unbounded await wedges the daemon.
+            await asyncio.wait_for(
+                self.client.write_gatt_char(RX_CHAR_UUID, data, response=True),
+                timeout=WRITE_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            log(f"Write timed out after {WRITE_TIMEOUT:g}s — link is half-open; "
+                "dropping it so the next cycle reconnects")
+            await self.kill_link()
             return False
+        except BleakError as e:
+            # An ATT-level error means the link still talks to us; let the
+            # normal `while client.is_connected` check decide its fate.
+            log(f"Write failed: {e} — payload: {data.decode()}")
+            return False
+        log(f"Sent: {data.decode()}")
+        return True
+
+    async def kill_link(self) -> None:
+        """Retire a half-open link so connect_and_run's loop exits and reconnects.
+
+        ``link_dead`` is what the loop actually tests: CoreBluetooth can keep
+        reporting ``is_connected`` on a peripheral that no longer answers, and
+        ``disconnect()`` on such a link can hang exactly like the write did —
+        so it is bounded too, and the flag stands on its own.
+        """
+        self.link_dead = True
+        try:
+            await asyncio.wait_for(self.client.disconnect(),
+                                   timeout=DISCONNECT_TIMEOUT)
+        except (BleakError, OSError, asyncio.TimeoutError) as e:
+            log(f"Disconnect of the half-open link failed: {e}")
 
 
 def _is_encryption_error(exc: BaseException) -> bool:
@@ -1379,7 +1555,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         # cached address and rescan.
         await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT)
     except (BleakError, asyncio.TimeoutError) as e:
-        log(f"Connection failed: {e}")
+        if should_log_failure(_conn_failures + 1):
+            log(f"Connection failed ({_conn_failures + 1}ª seguida): {e!r}")
         if sys.platform == "darwin" and _is_encryption_error(e):
             log("Encryption failed — likely a stale macOS bond; self-healing")
             if unpair_macos():
@@ -1391,40 +1568,61 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         return False
 
     if not client.is_connected:
-        log("Connection failed (no error but not connected)")
+        if should_log_failure(_conn_failures + 1):
+            log("Connection failed (no error but not connected)")
         return False
 
     log("Connected")
+    global _session_connected
+    _session_connected = True
     # Cache the resolved address/UUID so a later run can ask the OS to
     # reconnect this bonded device by identifier instead of waiting passively.
     if not isinstance(target, str) and getattr(target, "address", None):
         save_cached_address(target.address)
-    session = Session(client)
+    session = Session(client, tray_state)
     await session.setup_refresh_subscription()
 
     creds = _read_wifi_creds()
     if creds is not None:
         try:
             blob = json.dumps(creds, separators=(",", ":")).encode()
-            await client.write_gatt_char(PROV_CHAR_UUID, blob, response=False)
+            # Bounded for the same reason as write_payload — this one runs
+            # before the poll loop, so an unbounded hang here means the device
+            # never receives a single payload after connecting.
+            await asyncio.wait_for(
+                client.write_gatt_char(PROV_CHAR_UUID, blob, response=True),
+                timeout=WRITE_TIMEOUT,
+            )
             log(f"WiFi provisioning sent (ssid={creds['ssid']})")
         except (BleakError, OSError, ValueError) as e:
             log(f"WiFi provisioning skipped: {e}")
+        except asyncio.TimeoutError:
+            log("WiFi provisioning timed out; continuing to the poll loop")
 
     last_poll = 0.0
+    last_send = 0.0     # último write_payload bem-sucedido (keep-alive do backoff)
+    poll_failures = 0
     used_successfully = False
     cached_payload: dict | None = None
     art_sent_key: tuple | None = None
     try:
-        while client.is_connected and not stop_event.is_set():
+        # link_dead covers what is_connected cannot: CoreBluetooth still
+        # reports a half-open peripheral as connected (see Session.kill_link).
+        while client.is_connected and not session.link_dead and not stop_event.is_set():
             now = time.time()
             elapsed = now - last_poll
             if session.refresh_requested.is_set() or elapsed >= POLL_INTERVAL:
                 session.refresh_requested.clear()
+                consume_retry_after()   # descarta Retry-After de um poll anterior
                 payload = await poll_active_payload(
                     telemetry=session.latest_telemetry or None)
                 if payload is None:
-                    log("No usable config dir this cycle")
+                    poll_failures += 1
+                    delay = next_poll_delay(poll_failures, consume_retry_after())
+                    # Empurra last_poll pra frente: o próximo poll só vence
+                    # depois de ``delay`` (e não a cada TICK de 5 s).
+                    last_poll = time.time() + (delay - POLL_INTERVAL)
+                    log(f"No usable config dir this cycle (próximo poll em {int(delay)}s)")
                     # Only surface the actionable "token expired" error when there
                     # is genuinely no token anywhere — a None payload can also mean
                     # a transient network/API failure, which must not toast.
@@ -1438,10 +1636,14 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         # so the firmware's 90s freshness clock doesn't expire into
                         # "No data" while we're most likely still sitting at
                         # whatever % we last reported (e.g. 100%, exhausted).
-                        if await session.write_payload(cached_payload) and tray_state is not None:
-                            tray_state.set_connected(time.time())
+                        if await session.write_payload(cached_payload):
+                            last_send = time.time()
+                            if tray_state is not None:
+                                tray_state.set_connected(time.time())
                 elif await session.write_payload(payload):
+                    last_send = time.time()
                     last_poll = time.time()
+                    poll_failures = 0
                     used_successfully = True
                     cached_payload = payload
                     if tray_state is not None:
@@ -1461,8 +1663,22 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         cached_payload.pop("mi", None)
                     else:
                         cached_payload["mi"] = mi
-                    if await session.write_payload(cached_payload) and tray_state is not None:
-                        tray_state.set_connected(time.time())
+                    if await session.write_payload(cached_payload):
+                        last_send = time.time()
+                        if tray_state is not None:
+                            tray_state.set_connected(time.time())
+                # Backoff do poll em curso: reenvia o cache a cada ≤ 60 s, senão o
+                # firmware (90 s de frescor) cai em "No data".
+                if poll_failures > 0 and keepalive_due(time.time(), last_send):
+                    if await session.write_payload(cached_payload):
+                        last_send = time.time()
+                        if tray_state is not None:
+                            tray_state.set_connected(time.time())
+            else:
+                # Sem payload em cache e poll ainda não vencido: nada consome o
+                # evento, e um media_dirty setado faria o wait() abaixo voltar
+                # na hora (laço apertado sem o sleep de TICK).
+                session.media_dirty.clear()
 
             # Album art follows the track: whenever the (title, artist) pair
             # changes, push the new cover (or a clear frame). On failure the key
@@ -1490,9 +1706,13 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                 for w in waiters:
                     w.cancel()
     finally:
+        # Bounded: disconnecting a half-open link can hang exactly like the
+        # write that exposed it, and an unbounded await here would defeat
+        # Session.kill_link's timeout on the very next statement.
         try:
-            await client.disconnect()
-        except BleakError:
+            await asyncio.wait_for(client.disconnect(),
+                                   timeout=DISCONNECT_TIMEOUT)
+        except (BleakError, OSError, asyncio.TimeoutError):
             pass
 
     log("Device disconnected" if not stop_event.is_set() else "Stopping")
@@ -1528,7 +1748,7 @@ async def main(tray_state=None) -> None:
     log("=== Claude Usage Tracker Daemon (BLE, macOS) ===")
     log(f"Poll interval: {POLL_INTERVAL}s")
 
-    backoff = 1
+    global _conn_failures, _session_connected
     skip_addr: str | None = None  # macOS: a peripheral to skip for one cycle
     while not stop_event.is_set():
         # Apply any pending skip exactly once, then clear it so the next
@@ -1536,19 +1756,24 @@ async def main(tray_state=None) -> None:
         target = await discover_target(skip_addr=skip_addr)
         skip_addr = None
         if not target:
-            log(f"Device not found, retrying in {backoff}s...")
+            _conn_failures += 1
+            backoff = reconnect_delay(_conn_failures)
+            if should_log_failure(_conn_failures):
+                log(f"Device not found ({_conn_failures}ª seguida), retrying in {backoff:.0f}s...")
             if tray_state is not None:
                 tray_state.set_scanning()
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 60)
             continue
 
         addr = target if isinstance(target, str) else target.address
+        _session_connected = False
         ok = await connect_and_run(target, stop_event, tray_state)
         if not ok:
+            _conn_failures = next_conn_failures(_conn_failures, _session_connected)
+            backoff = reconnect_delay(_conn_failures)
             if tray_state is not None:
                 tray_state.set_scanning()
             if sys.platform == "darwin":
@@ -1562,9 +1787,8 @@ async def main(tray_state=None) -> None:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
-            backoff = min(backoff * 2, 60)
         else:
-            backoff = 1
+            _conn_failures = 0
 
 
 if __name__ == "__main__":

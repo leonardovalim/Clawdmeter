@@ -484,8 +484,30 @@ def write_chime_setting(value: str) -> None:
     else:
         lines.append(f"chime = {value}")
 
+    _write_config_atomic("\n".join(lines) + "\n")
+
+
+def _write_config_atomic(text: str) -> None:
+    """Grava CONFIG_FILE de forma atômica e com modo 0600.
+
+    O arquivo guarda asana_token, wifi_password e device_token (era 0644, legível
+    por qualquer usuário local) e o daemon o relê a cada poll: write_text() trunca
+    antes de escrever, então uma leitura no meio via um arquivo vazio e voltava
+    aos defaults. Escreve num temporário 0600 no mesmo diretório e troca com
+    os.replace() (atômico no mesmo filesystem).
+    """
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text("\n".join(lines) + "\n")
+    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=CONFIG_FILE.parent)  # mkstemp já cria 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, CONFIG_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_clock_setting() -> str:

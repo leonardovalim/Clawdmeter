@@ -528,28 +528,37 @@ void loop() {
         // suprime o Space/Shift+Tab dos botões individuais e mostra a contagem;
         // ao completar, apaga as creds do NVS e sobe o portal de setup.
         static uint32_t combo_since = 0;
+        static bool combo_done = false;   // gesto já completou: espera soltar os botões
+        static bool primary_was = false, primary_wake_swallowed = false;
+        static bool secondary_was = false, secondary_wake_swallowed = false;
         bool combo = board_caps().button_count >= 2 &&
                      input_hal_is_held(INPUT_BTN_PRIMARY) &&
                      input_hal_is_held(INPUT_BTN_SECONDARY);
         if (combo) {
             if (combo_since == 0) { combo_since = millis(); ble_keyboard_release(); }
+            // Mantém o "estado anterior" em dia durante o gesto: senão, ao soltar
+            // um botão antes do outro, o que sobra gera uma borda de "pressionado"
+            // falsa e vaza Space / Shift+Tab pro host.
+            primary_was = true;
+            secondary_was = true;
             uint32_t held = millis() - combo_since;
-            if (held >= WIFI_RESET_ARM_MS) {
+            if (combo_done) {
+                // já resetou o WiFi neste gesto; não repete enquanto segurar
+            } else if (held >= WIFI_RESET_ARM_MS) {
                 int rem = (int)((WIFI_RESET_HOLD_MS + 999 - held) / 1000);
                 ui_wifi_reset_countdown(rem > 0 ? rem : 0);
             }
-            if (held >= WIFI_RESET_HOLD_MS) {
+            if (!combo_done && held >= WIFI_RESET_HOLD_MS) {
                 ui_wifi_reset_countdown(-1);
                 Serial.println("WiFi reset gesture: forget creds + portal");
                 sprint_net_forget();
                 wifi_portal_start(true);
-                combo_since = 0;
+                combo_done = true;
             }
         } else {
         if (combo_since != 0) { combo_since = 0; ui_wifi_reset_countdown(-1); }
+        combo_done = false;
 
-        static bool primary_was = false;
-        static bool primary_wake_swallowed = false;
         bool primary_now = input_hal_is_held(INPUT_BTN_PRIMARY);
         if (primary_now != primary_was) {
             if (primary_now) {
@@ -563,8 +572,6 @@ void loop() {
         }
 
         if (board_caps().button_count >= 2) {
-            static bool secondary_was = false;
-            static bool secondary_wake_swallowed = false;
             bool secondary_now = input_hal_is_held(INPUT_BTN_SECONDARY);
             if (secondary_now != secondary_was) {
                 if (secondary_now) {
@@ -609,10 +616,15 @@ void loop() {
     if (data_link) {
         both_down_since = 0;
         if (wifi_portal_active() && !wifi_portal_is_manual()) wifi_portal_stop();
-    } else if (!wifi_portal_active() && !ble_has_bonds()
-               && ble_get_state() == BLE_STATE_INIT) {
+    } else if (!wifi_portal_active() && ble_get_state() == BLE_STATE_INIT
+               && !ble_has_bonds()) {
         // Só dispara o portal se o BLE nem inicializou. Se está anunciando,
         // espera — o host pode só estar demorando pra conectar/re-bond.
+        // ATENÇÃO: ble_init() anuncia logo no boot, então BLE_STATE_INIT quase
+        // nunca é visto aqui e este auto-onboarding está na prática desligado
+        // (decisão do commit b020400: BLE tem prioridade). O portal abre pelo
+        // gesto dos 2 botões ou pelo comando serial "portal". (ble_has_bonds()
+        // por último: é caro e esta condição é avaliada a cada loop.)
         if (both_down_since == 0) both_down_since = millis();
         else if (millis() - both_down_since >= WIFI_AUTO_PORTAL_MS) wifi_portal_start(false);
     }

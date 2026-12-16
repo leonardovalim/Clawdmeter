@@ -607,18 +607,22 @@ def detect_hour_format() -> int:
 
 
 def add_clock_fields(payload: dict) -> None:
-    """Add wall-clock fields to the payload when the config opts in.
+    """Add wall-clock fields to the payload.
 
-    "t"  = local wall-clock epoch (UTC epoch shifted by the tz offset) so the
-           device can show the time without an RTC.
-    "tf" = 12 or 24, the hour format the device should render.
+    "lt" = local wall-clock epoch (UTC epoch shifted by the tz offset), ALWAYS
+           sent, so the device can print absolute reset times ("Resets 16:10")
+           without an RTC.
+    "tf" = 12 or 24, the hour format the device should render (always sent).
+    "t"  = the same epoch, only when the config opts in (`clock` != off): it is
+           what turns the Usage title into a clock.
     """
     clock = read_clock_setting()
-    if clock == "off":
-        return
     tf = 24 if clock == "24" else 12 if clock == "12" else detect_hour_format()
-    payload["t"] = int(time.time()) + time.localtime().tm_gmtoff
+    now_local = int(time.time()) + time.localtime().tm_gmtoff
+    payload["lt"] = now_local
     payload["tf"] = tf
+    if clock != "off":
+        payload["t"] = now_local
 
 
 def _cache_hit_from_resp(resp) -> int:
@@ -1195,7 +1199,7 @@ async def poll_api(token: str) -> dict | None:
             "ok": True,
         }
     add_chime_field(payload)   # adds "c":1 iff the config opts in
-    add_clock_fields(payload)   # adds "t" + "tf" iff the config opts in
+    add_clock_fields(payload)   # always adds "lt" + "tf"; "t" (title clock) only if opted in
     payload["ch"] = _cache_hit_from_resp(resp)   # cache hit % from this call's body
     return payload
 

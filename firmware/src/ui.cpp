@@ -10,6 +10,7 @@
 #include "hal/sound_hal.h"
 #include "ble.h"
 #include "version.h"
+#include "reset_fmt.h"
 #include "ble.h"
 
 // Custom fonts (scaled for 314 PPI, ~1.9x from original 165 PPI)
@@ -796,7 +797,7 @@ static void update_pace_screen(const UsageData* data) {
     char reset[24];
     const int mins = data->session_reset_mins;
     if (mins < 0)                    reset[0] = '\0';
-    else if (data->clock_epoch > 0) { char t[12]; fmt_clock(data->clock_epoch + (long)mins * 60, t, sizeof(t));
+    else if (data->local_epoch > 0) { char t[12]; fmt_clock(data->local_epoch + (long)mins * 60, t, sizeof(t));
                                       snprintf(reset, sizeof(reset), " · reset %s", t); }
     else                            { char r[12]; fmt_rel(mins, r, sizeof(r));
                                       snprintf(reset, sizeof(reset), " · reset em %s", r); }
@@ -827,9 +828,9 @@ static void update_pace_screen(const UsageData* data) {
             float hrs = (100.0f - data->session_pct) / pace_rate;
             if (hrs < 0.0f) hrs = 0.0f;   // already at/over 100
             int   out_mins = (int)(hrs * 60.0f + 0.5f);
-            if (data->clock_epoch > 0) {
+            if (data->local_epoch > 0) {
                 char t[12];
-                fmt_clock(data->clock_epoch + (long)out_mins * 60, t, sizeof(t));
+                fmt_clock(data->local_epoch + (long)out_mins * 60, t, sizeof(t));
                 snprintf(status, sizeof(status), "Esgota ~%s%s", t, reset);
             } else {
                 char r[12];
@@ -1424,6 +1425,7 @@ void ui_update(const UsageData* data) {
     last_data_ms = lv_tick_get();   // a valid usage update just landed → dot goes green
     data_received = true;
 
+    if (data->local_epoch > 0) clock_fmt = data->clock_fmt;   // reset labels + Pace use it even with the title clock off
     if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
         clock_base_epoch = data->clock_epoch;
         clock_base_ms = last_data_ms;
@@ -1473,7 +1475,8 @@ void ui_update(const UsageData* data) {
                         LV_ALIGN_OUT_RIGHT_TOP, 4, 12);
     } else {
         lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
-        format_reset_time(data->session_reset_mins, buf, sizeof(buf));
+        if (!format_reset_at(data->session_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
+            format_reset_time(data->session_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_session_reset, buf);
     }
 
@@ -1497,7 +1500,8 @@ void ui_update(const UsageData* data) {
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
         lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
         lv_obj_set_style_bg_color(bar_weekly, pct_color(data->weekly_pct), LV_PART_INDICATOR);
-        format_reset_time(data->weekly_reset_mins, buf, sizeof(buf));
+        if (!format_reset_at(data->weekly_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
+            format_reset_time(data->weekly_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_weekly_reset, buf);
     }
 

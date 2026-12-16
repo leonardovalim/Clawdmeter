@@ -150,6 +150,7 @@ static bool parse_json(const char* json, UsageData* out) {
     out->period_days = doc["pd"] | 30;
     strlcpy(out->reset_date, doc["rd"] | "", sizeof(out->reset_date));
     out->clock_epoch = doc["t"] | 0L;
+    out->local_epoch = doc["lt"] | (doc["t"] | 0L);   // older daemons only send "t" (clock on)
     out->clock_fmt = doc["tf"] | 24;
     out->ok = doc["ok"] | false;
 

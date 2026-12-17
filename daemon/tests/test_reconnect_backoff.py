@@ -13,11 +13,13 @@ def test_primeiras_falhas_reconectam_rapido():
     assert mod.reconnect_delay(10) == 10
 
 
-def test_falhas_longas_degradam_para_30_e_depois_60():
-    assert mod.reconnect_delay(11) == 30
-    assert mod.reconnect_delay(30) == 30
-    assert mod.reconnect_delay(31) == 60
-    assert mod.reconnect_delay(10_000) == 60
+def test_falhas_longas_continuam_em_10s_pra_voltar_logo_apos_o_sono():
+    # O aparelho dorme por horas; ao acordar o usuário espera ver o % em
+    # segundos, então a espera nunca passa de 10 s (o log já é limitado por
+    # should_log_failure).
+    assert mod.reconnect_delay(11) == 10
+    assert mod.reconnect_delay(31) == 10
+    assert mod.reconnect_delay(10_000) == 10
 
 
 def test_sem_falhas_comeca_em_1s():

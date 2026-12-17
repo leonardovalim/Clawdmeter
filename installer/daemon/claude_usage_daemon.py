@@ -131,14 +131,13 @@ def parse_retry_after(value: str | None) -> float | None:
 def reconnect_delay(failures: int) -> float:
     """Espera (s) antes de tentar reconectar depois de ``failures`` falhas seguidas.
 
-    Início rápido (1, 2, 4, 8, 10 s): após o sono o aparelho volta a anunciar e
-    queremos reconectar logo. Depois de 10 falhas seguidas (aparelho dormindo
-    ou longe), degrada pra 30 s e, depois de 30, pra 60 s — antes ficava em 10 s
-    pra sempre (~90 tentativas/hora, 30 mil falhas seguidas num trecho de 14 dias).
+    1, 2, 4, 8 e no máximo 10 s, sempre. O aparelho dorme por horas e derruba o
+    BLE a cada sono; ao acordar (toque) o usuário quer ver o % em poucos
+    segundos, então não há degradação pra 30/60 s (isso fazia o retorno levar
+    até ~80 s depois de um sono longo). O spam no log é contido por
+    ``should_log_failure``.
     """
-    if failures <= 10:
-        return float(min(2 ** max(failures - 1, 0), 10))
-    return 30.0 if failures <= 30 else 60.0
+    return float(min(2 ** max(failures - 1, 0), 10))
 
 
 # O firmware considera o dado vivo por 90 s (DATA_FRESH_MS); durante o backoff do

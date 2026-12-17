@@ -15,6 +15,7 @@ struct UsageData {
     int period_days;         // total billing period length in days (Enterprise)
     char reset_date[12];     // formatted reset date e.g. "Jul 1" (Enterprise)
     int  data_age_s;         // seconds the daemon-side data is old ("ag"; set on cache resends); 0 = fresh
+    int  limit_alert_mins;   // >=0: no ritmo atual bate o limite em N min (antes do reset); -1 = sem alerta (calculado no firmware)
     long local_epoch;        // local wall-clock epoch (s), always sent by newer daemons ("lt"); 0 = unknown
     long clock_epoch;        // local wall-clock epoch (s) from daemon; 0 = not provided
     int  clock_fmt;          // 12 or 24 (hour format from daemon); defaults to 24

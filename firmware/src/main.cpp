@@ -11,6 +11,8 @@
 #include "ble.h"
 #include "splash.h"
 #include "usage_rate.h"
+#include "limit_alert.h"
+#include "reset_fmt.h"
 #include "idle.h"
 #include "idle_cfg.h"
 #include "sleep.h"
@@ -32,6 +34,7 @@ static UsageData usage = {};
 // long session_pct has gone unchanged; usage_rate_per_hour() covers the
 // "heavy pace" side, no separate state needed for that.
 static float    last_seen_session_pct = -1.0f;  // sentinel: no sample yet
+static LimitAlertState limit_alert_state = {false, false};
 static uint32_t last_pct_change_ms = 0;
 
 // Slides IDLE_TIMEOUT_MS down toward IDLE_TIMEOUT_MIN_MS the longer
@@ -732,6 +735,19 @@ void loop() {
             if (session_reset && usage.chime && !sleep_take_reset_chimed()) {
                 Serial.println("session reset detected — chime");
                 sound_hal_play_reset();
+            }
+            // Alerta de ritmo: "nesse ritmo bate o limite antes do reset".
+            if (session_reset) limit_alert_reset(&limit_alert_state);
+            {
+                LimitAlertInput li = {usage.session_pct, usage_rate_per_hour(),
+                                      usage.session_reset_mins, usage.data_age_s};
+                bool just_fired = false;
+                usage.limit_alert_mins = limit_alert_eval(li, &limit_alert_state, &just_fired);
+                if (just_fired) {
+                    Serial.printf("limit alert: limite em ~%d min (s=%.1f%%, %.1f%%/h)\n",
+                                  usage.limit_alert_mins, usage.session_pct, li.rate_per_hour);
+                    if (usage.chime) sound_hal_play_warn();
+                }
             }
             if (g_after != g_before) {
                 Serial.printf("usage rate: group %d -> %d (s=%.2f%%)\n",

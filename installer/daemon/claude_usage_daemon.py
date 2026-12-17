@@ -109,6 +109,29 @@ def reconnect_delay(failures: int) -> float:
 # poll o payload em cache é reenviado nesse intervalo pra tela não cair em "No data".
 KEEPALIVE_INTERVAL = POLL_INTERVAL
 
+# Último payload bom, mantido no processo (sobrevive às reconexões BLE: o aparelho
+# derruba o BLE a cada light-sleep e o daemon reconecta). Ao conectar, ele é
+# reenviado na hora, em vez de esperar a chamada à API, que pode demorar segundos
+# ou falhar (DNS fora do ar) e deixaria o aparelho em "No data". O horário absoluto
+# do reset ("lt" + "sr") continua correto num payload velho.
+CACHE_MAX_AGE = 1800.0
+_last_good_payload: tuple[dict, float] | None = None
+
+
+def remember_good_payload(payload: dict, now: float | None = None) -> None:
+    global _last_good_payload
+    _last_good_payload = (dict(payload), time.time() if now is None else now)
+
+
+def recent_cached_payload(now: float | None = None) -> dict | None:
+    """Cópia do último payload bom se ele tem até CACHE_MAX_AGE segundos."""
+    if _last_good_payload is None:
+        return None
+    payload, ts = _last_good_payload
+    if (time.time() if now is None else now) - ts > CACHE_MAX_AGE:
+        return None
+    return dict(payload)
+
 
 def keepalive_due(now: float, last_send: float) -> bool:
     return now - last_send >= KEEPALIVE_INTERVAL
@@ -1636,6 +1659,17 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
     cached_payload: dict | None = None
     art_sent_key: tuple | None = None
     try:
+        # Mostra o último dado conhecido já na conexão, sem esperar a API.
+        cached_payload = recent_cached_payload()
+        if cached_payload is not None:
+            mi = await _get_media_info()
+            if mi is None:
+                cached_payload.pop("mi", None)
+            else:
+                cached_payload["mi"] = mi
+            if await session.write_payload(cached_payload):
+                last_send = time.time()
+                log("Reenviado o último dado conhecido (antes da chamada à API)")
         # link_dead covers what is_connected cannot: CoreBluetooth still
         # reports a half-open peripheral as connected (see Session.kill_link).
         while client.is_connected and not session.link_dead and not stop_event.is_set():
@@ -1676,6 +1710,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                     poll_failures = 0
                     used_successfully = True
                     cached_payload = payload
+                    remember_good_payload(payload)
                     if tray_state is not None:
                         tray_state.set_connected(time.time())
 

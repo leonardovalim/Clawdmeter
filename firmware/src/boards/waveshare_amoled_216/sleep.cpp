@@ -48,4 +48,10 @@ void sleep_hal_restore_gpio(void) {
     // Por último, de propósito: não depende do que o driver faz com int_type nas
     // chamadas acima. O handler do attachInterrupt() continua registrado.
     gpio_set_intr_type((gpio_num_t)TP_INT, GPIO_INTR_NEGEDGE);
+    // Os botões são lidos por polling (input_hal_is_held), sem handler. O
+    // pinMode() de ensure_gpios_configured() preserva o int_type atual: com
+    // LOW_LEVEL sobrando do sono, segurar o botão acordado dispararia
+    // interrupção por nível sem ninguém atendendo. DISABLE fecha isso.
+    gpio_set_intr_type((gpio_num_t)BTN_BACK_GPIO, GPIO_INTR_DISABLE);
+    gpio_set_intr_type((gpio_num_t)BTN_FWD_GPIO,  GPIO_INTR_DISABLE);
 }

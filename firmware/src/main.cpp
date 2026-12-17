@@ -305,6 +305,10 @@ static const char* reset_reason_str(esp_reset_reason_t r) {
 // diz ONDE o loop travou (0 = nunca rodou). Custo: uma escrita de inteiro.
 static RTC_NOINIT_ATTR uint32_t loop_stage_magic;
 static RTC_NOINIT_ATTR uint32_t loop_stage_val;
+// Cópia (RAM normal) da etapa do boot ANTERIOR, tirada no início do setup(): o
+// loop() sobrescreve loop_stage_val na primeira volta, e o comando "status" roda
+// dentro do próprio loop, então lê-lo ao vivo mostraria sempre o boot atual.
+static uint32_t prev_loop_stage = 0xFFFFFFFFu;
 #define LSTAGE(n) (loop_stage_val = (n))
 static const char* const LSTAGE_NAMES[] = {"-", "idle_tick", "sleep_tick", "lv_timer_handler",
     "ui_tick_anim", "ble_tick", "wifi_portal_tick", "sprint_net_tick", "power_hal_tick",
@@ -316,9 +320,9 @@ static const char* const LSTAGE_NAMES[] = {"-", "idle_tick", "sleep_tick", "lv_t
 // reflashar (o que apagaria o registrador de reset antes de lermos).
 static void print_status(void) {
     Serial.printf("reset reason: %s\n", reset_reason_str(esp_reset_reason()));
-    if (loop_stage_magic == 0x4C535447u) {
+    if (prev_loop_stage != 0xFFFFFFFFu) {
         Serial.printf("loop: ultima etapa do boot anterior = %s\n",
-            loop_stage_val < (sizeof(LSTAGE_NAMES) / sizeof(LSTAGE_NAMES[0])) ? LSTAGE_NAMES[loop_stage_val] : "?");
+            prev_loop_stage < (sizeof(LSTAGE_NAMES) / sizeof(LSTAGE_NAMES[0])) ? LSTAGE_NAMES[prev_loop_stage] : "?");
     }
     Serial.printf("uptime_ms: %lu\n", (unsigned long)millis());
     Serial.printf("free heap: %u bytes\n", (unsigned)esp_get_free_heap_size());
@@ -384,6 +388,10 @@ static void watchdog_init(void) {
 }
 
 void setup() {
+    // RTC_NOINIT só é confiável quando não foi power-on (aí tem lixo).
+    if (loop_stage_magic == 0x4C535447u && esp_reset_reason() != ESP_RST_POWERON)
+        prev_loop_stage = loop_stage_val;
+    loop_stage_magic = 0;
     Serial.begin(115200);
     delay(300);
     Serial.println("{\"ready\":true}");
@@ -736,7 +744,7 @@ void loop() {
             // WiFi Sprint wins when fresh; otherwise the BLE bd already in
             // `usage` stays (fallback). No-op stub on non-WiFi boards.
             sprint_net_get(&usage);
-            ui_update(&usage);
+            LSTAGE(14); ui_update(&usage);
             // Send telemetry on every data receipt so the daemon always has a
             // fresh battery+screen snapshot to pair with this payload in the log.
             ble_send_telemetry(pct, (int)cur_screen, charging, &usage);

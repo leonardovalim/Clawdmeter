@@ -512,12 +512,12 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_align(lbl_title, LV_ALIGN_TOP_MID, 16, L.title_y);
 
     // Aviso de dado velho: só aparece quando a API do daemon está fora e ele
-    // reenvia o último valor conhecido (campo "ag"). Fica na linha do título.
+    // reenvia o último valor conhecido (campo "ag"). Fica no canto esquerdo da linha do título (bateria à direita).
     lbl_stale = lv_label_create(usage_container);
     lv_label_set_text(lbl_stale, "");
     lv_obj_set_style_text_font(lbl_stale, &font_styrene_16, 0);
     lv_obj_set_style_text_color(lbl_stale, COL_AMBER, 0);
-    lv_obj_align(lbl_stale, LV_ALIGN_TOP_RIGHT, -22, L.title_y + 22);
+    lv_obj_align(lbl_stale, LV_ALIGN_TOP_LEFT, L.margin, L.title_y + 22);   // esquerda: a bateria ocupa o canto direito
     lv_obj_add_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
 
     // Usage panels (shown when connected) live in a transparent full-size group

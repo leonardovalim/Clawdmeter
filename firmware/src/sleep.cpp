@@ -84,14 +84,19 @@ static void sleep_cycle(void) {
         CRUMB(3);
         esp_light_sleep_start();
         CRUMB(4);
+        // Causa lida ANTES de restaurar os pinos; a restauração roda a CADA wake
+        // (inclusive os de timer de 1 s), senão o INT do toque fica em LOW_LEVEL
+        // com handler de borda durante a janela até a próxima volta.
+        const esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
+        sleep_hal_restore_gpio();
 #ifdef DIAG_SLEEP
-        { esp_sleep_wakeup_cause_t c = esp_sleep_get_wakeup_cause();
+        { esp_sleep_wakeup_cause_t c = wake_cause;
           if (c == ESP_SLEEP_WAKEUP_GPIO) crumb.wakes_gpio++;
           else if (c == ESP_SLEEP_WAKEUP_TIMER) crumb.wakes_timer++;
           else crumb.wakes_other++; }
 #endif
 
-        if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+        if (wake_cause == ESP_SLEEP_WAKEUP_GPIO) {
             Serial.println("sleep: wake por GPIO (toque/botão)");
             break;
         }
@@ -163,7 +168,6 @@ void sleep_tick(void) {
     uint32_t dg_enter = millis();
 #endif
     sleep_cycle();
-    sleep_hal_restore_gpio();   // INT do toque volta a FALLING (ver sleep_hal.h)
 #ifdef DIAG_SLEEP
     uint32_t dg0 = millis();
     dg.slept = dg0 - dg_enter;

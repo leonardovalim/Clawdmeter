@@ -163,14 +163,32 @@ AGE_STAMP_MIN = 30.0   # abaixo disso o dado conta como fresco (sem campo "ag")
 
 
 def stamp_age(payload: dict, fetched_at: float, now: float) -> dict:
-    """Cópia do payload com "ag" = idade do dado em segundos, se já passou de
-    AGE_STAMP_MIN. Usado nos reenvios do cache (reconexão, keep-alive, mídia):
-    sem isso o aparelho trata o reenvio como dado novo e mostra números velhos
-    como se fossem atuais quando a API está fora."""
+    """Cópia do payload em cache ajustada ao instante do reenvio.
+
+    O firmware trata todo payload recebido como "agora"; num reenvio do cache
+    (reconexão, keep-alive, mídia) os campos de tempo estariam velhos. Se o dado
+    tem >= AGE_STAMP_MIN segundos:
+      "ag"      = idade em segundos (a tela mostra "12 min ago");
+      "lt","t"  = avançam pra agora (o relógio do título não volta no tempo);
+      "sr","wr" = minutos até o reset, descontada a idade (o chime e o "Esgota ~"
+                  contam a partir de agora). Se o reset já passou vira -1
+                  (desconhecido): não arma chime e a tela mostra "---".
+    O horário absoluto do reset (lt + sr*60) é preservado. Sempre passe o payload
+    original do cache (não um já carimbado): a conta não é idempotente.
+    """
     out = {k: v for k, v in payload.items() if k != "ag"}
     age = now - fetched_at
-    if age >= AGE_STAMP_MIN:
-        out["ag"] = int(age)
+    if age < AGE_STAMP_MIN:
+        return out
+    out["ag"] = int(age)
+    for key in ("lt", "t"):
+        if key in out:
+            out[key] = int(out[key] + age)
+    for key in ("sr", "wr"):
+        mins = out.get(key)
+        if isinstance(mins, int) and mins >= 0:
+            left = round(mins - age / 60.0)
+            out[key] = left if left > 0 else -1
     return out
 
 

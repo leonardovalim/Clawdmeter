@@ -39,3 +39,13 @@ void sleep_hal_prepare_gpio_wakeup(void) {
     gpio_wakeup_enable((gpio_num_t)BTN_FWD_GPIO,  GPIO_INTR_LOW_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 }
+
+void sleep_hal_restore_gpio(void) {
+    gpio_wakeup_disable((gpio_num_t)TP_INT);
+    gpio_wakeup_disable((gpio_num_t)BTN_BACK_GPIO);
+    gpio_wakeup_disable((gpio_num_t)BTN_FWD_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    // Por último, de propósito: não depende do que o driver faz com int_type nas
+    // chamadas acima. O handler do attachInterrupt() continua registrado.
+    gpio_set_intr_type((gpio_num_t)TP_INT, GPIO_INTR_NEGEDGE);
+}

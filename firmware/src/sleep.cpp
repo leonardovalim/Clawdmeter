@@ -163,6 +163,7 @@ void sleep_tick(void) {
     uint32_t dg_enter = millis();
 #endif
     sleep_cycle();
+    sleep_hal_restore_gpio();   // INT do toque volta a FALLING (ver sleep_hal.h)
 #ifdef DIAG_SLEEP
     uint32_t dg0 = millis();
     dg.slept = dg0 - dg_enter;

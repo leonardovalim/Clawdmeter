@@ -300,11 +300,25 @@ static const char* reset_reason_str(esp_reset_reason_t r) {
     }
 }
 
+// Última etapa do loop() alcançada, em RTC_NOINIT: sobrevive ao reset do TWDT e
+// diz ONDE o loop travou (0 = nunca rodou). Custo: uma escrita de inteiro.
+static RTC_NOINIT_ATTR uint32_t loop_stage_magic;
+static RTC_NOINIT_ATTR uint32_t loop_stage_val;
+#define LSTAGE(n) (loop_stage_val = (n))
+static const char* const LSTAGE_NAMES[] = {"-", "idle_tick", "sleep_tick", "lv_timer_handler",
+    "ui_tick_anim", "ble_tick", "wifi_portal_tick", "sprint_net_tick", "power_hal_tick",
+    "imu_tick", "sound/splash tick", "display_hal_tick", "botoes/ble/telemetria", "ble_has_data/parse",
+    "ui_update", "delay"};
+
 // Serial "status": motivo do último reset + uptime, pra distinguir um wake
 // normal do light-sleep de uma recuperação real do watchdog sem precisar
 // reflashar (o que apagaria o registrador de reset antes de lermos).
 static void print_status(void) {
     Serial.printf("reset reason: %s\n", reset_reason_str(esp_reset_reason()));
+    if (loop_stage_magic == 0x4C535447u) {
+        Serial.printf("loop: ultima etapa do boot anterior = %s\n",
+            loop_stage_val < (sizeof(LSTAGE_NAMES) / sizeof(LSTAGE_NAMES[0])) ? LSTAGE_NAMES[loop_stage_val] : "?");
+    }
     Serial.printf("uptime_ms: %lu\n", (unsigned long)millis());
     Serial.printf("free heap: %u bytes\n", (unsigned)esp_get_free_heap_size());
     // Pool interno do LVGL: com LV_ASSERT_MALLOC o esgotamento vira while(1) e o
@@ -495,32 +509,34 @@ static void pair_tick(void) {
 
 void loop() {
     esp_task_wdt_reset();
+    loop_stage_magic = 0x4C535447u;
     // Recomputed every loop() (not just on fresh BLE data) so the stale side
     // of the ramp keeps sliding even while disconnected or between polls.
     if (usage.valid) idle_set_timeout_ms(compute_idle_timeout_ms(millis()));
 #ifdef DIAG_SLEEP
     sleep_diag_poll();
 #endif
-    idle_tick();
-    sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
-    lv_timer_handler();
-    ui_tick_anim();
-    ble_tick();
-    wifi_portal_tick();
+    LSTAGE(1); idle_tick();
+    LSTAGE(2); sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
+    LSTAGE(3); lv_timer_handler();
+    LSTAGE(4); ui_tick_anim();
+    LSTAGE(5); ble_tick();
+    LSTAGE(6); wifi_portal_tick();
     // No WiFi fetch while the setup AP is up — the portal owns the radio and we
     // want the memory headroom free (no concurrent TLS handshake).
-    if (!wifi_portal_active()) sprint_net_tick();
-    power_hal_tick();
-    imu_hal_tick();
+    LSTAGE(7); if (!wifi_portal_active()) sprint_net_tick();
+    LSTAGE(8); power_hal_tick();
+    LSTAGE(9); imu_hal_tick();
     // Enquanto o portal de setup está no ar, congela a troca de tela por
     // orientação — senão o QR (que só vive na tela Sprint) sairia de vista.
     if (!wifi_portal_active()) imu_screen_tick();
-    sound_hal_tick();
+    LSTAGE(10); sound_hal_tick();
     splash_tick();
     // Rotation transition (blank + ramp) would fight the idle fade — skip
     // ticks while the panel is dark. A rotation that happens during sleep
     // is detected by the next tick after wake and ramped in then.
-    if (!idle_is_asleep()) display_hal_tick();
+    LSTAGE(11); if (!idle_is_asleep()) display_hal_tick();
+    LSTAGE(12);
 
     // ---- Physical buttons ----
     //   PRIMARY   → HID Space  (Claude Code voice-mode PTT)
@@ -675,6 +691,7 @@ void loop() {
     }
 
     check_serial_cmd();
+    LSTAGE(13);
 
     {
         const uint8_t* art;
@@ -735,9 +752,9 @@ void loop() {
         UsageData wifi_probe = usage;
         if (sprint_net_get(&wifi_probe) && !bd_snapshot_equal(wifi_probe, usage)) {
             usage = wifi_probe;
-            ui_update(&usage);
+            LSTAGE(14); ui_update(&usage);
         }
     }
 
-    delay(5);
+    LSTAGE(15); delay(5);
 }

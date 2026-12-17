@@ -18,3 +18,11 @@ bool sleep_hal_wake_pins_idle(void);
 // buttons — and call esp_sleep_enable_gpio_wakeup(). Shared code adds the
 // timer wakeup on top, then enters light sleep.
 void sleep_hal_prepare_gpio_wakeup(void);
+
+// Chamada DEPOIS de sair do light-sleep (qualquer causa de wake): desarma o wake
+// por GPIO e devolve ao pino de toque o tipo de interrupção que o ISR normal
+// espera. gpio_wakeup_enable(LOW_LEVEL) sobrescreve o tipo do pino (observado no
+// aparelho: int_type=4 com o aparelho acordado) e, sem isto, o ISR do toque deixa
+// de ver bordas de descida e passa a disparar por nível. No-op nos boards sem
+// wake por GPIO.
+void sleep_hal_restore_gpio(void);

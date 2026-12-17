@@ -81,6 +81,42 @@ def next_poll_delay(failures: int, retry_after: float | None = None) -> float:
     return delay
 
 
+# Estado do poll mantido no processo: o aparelho derruba o BLE a cada sono e o
+# daemon reconecta; com estado local a cada reconexão o backoff (e o Retry-After)
+# zerava e a API era consultada de novo na hora, em plena falha/limite.
+_poll_state: tuple[int, float] = (0, 0.0)
+
+
+def save_poll_state(failures: int, last_poll: float) -> None:
+    global _poll_state
+    _poll_state = (failures, last_poll)
+
+
+def load_poll_state() -> tuple[int, float]:
+    return _poll_state
+
+
+def register_poll_failure(failures: int, has_token: bool,
+                          retry_after: float | None) -> tuple[int, float]:
+    """(novas falhas, espera até o próximo poll) após um poll sem payload.
+
+    Sem nenhum token (usuário deslogado) não é falha de rede: não escala o
+    backoff, pra voltar a funcionar em até POLL_INTERVAL depois do login.
+    """
+    if not has_token:
+        return failures, float(POLL_INTERVAL)
+    failures += 1
+    return failures, next_poll_delay(failures, retry_after)
+
+
+def poll_is_due(now: float, last_poll: float, refresh_requested: bool, failures: int) -> bool:
+    """Se o poll da API venceu. Um pedido de refresh do aparelho antecipa o poll
+    só com a API saudável: em backoff (falha/Retry-After) ele não fura a espera."""
+    if failures == 0 and refresh_requested:
+        return True
+    return now - last_poll >= POLL_INTERVAL
+
+
 def parse_retry_after(value: str | None) -> float | None:
     """Retry-After em segundos; datas HTTP e valores inválidos/negativos → None."""
     if value is None:
@@ -563,12 +599,15 @@ def _write_config_atomic(text: str) -> None:
     aos defaults. Escreve num temporário 0600 no mesmo diretório e troca com
     os.replace() (atômico no mesmo filesystem).
     """
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=CONFIG_FILE.parent)  # mkstemp já cria 0600
+    # Se o config é um symlink (dotfiles), grava no alvo e preserva o link: um
+    # os.replace() em cima do caminho do link o trocaria por um arquivo comum.
+    target = Path(os.path.realpath(CONFIG_FILE))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".config.", dir=target.parent)  # mkstemp já cria 0600
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
-        os.replace(tmp, CONFIG_FILE)
+        os.replace(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -1652,9 +1691,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         except asyncio.TimeoutError:
             log("WiFi provisioning timed out; continuing to the poll loop")
 
-    last_poll = 0.0
+    poll_failures, last_poll = load_poll_state()   # backoff sobrevive à reconexão
     last_send = 0.0     # último write_payload bem-sucedido (keep-alive do backoff)
-    poll_failures = 0
     used_successfully = False
     cached_payload: dict | None = None
     art_sent_key: tuple | None = None
@@ -1674,18 +1712,18 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
         # reports a half-open peripheral as connected (see Session.kill_link).
         while client.is_connected and not session.link_dead and not stop_event.is_set():
             now = time.time()
-            elapsed = now - last_poll
-            if session.refresh_requested.is_set() or elapsed >= POLL_INTERVAL:
+            if poll_is_due(now, last_poll, session.refresh_requested.is_set(), poll_failures):
                 session.refresh_requested.clear()
                 consume_retry_after()   # descarta Retry-After de um poll anterior
                 payload = await poll_active_payload(
                     telemetry=session.latest_telemetry or None)
                 if payload is None:
-                    poll_failures += 1
-                    delay = next_poll_delay(poll_failures, consume_retry_after())
+                    poll_failures, delay = register_poll_failure(
+                        poll_failures, _any_token_available(), consume_retry_after())
                     # Empurra last_poll pra frente: o próximo poll só vence
                     # depois de ``delay`` (e não a cada TICK de 5 s).
                     last_poll = time.time() + (delay - POLL_INTERVAL)
+                    save_poll_state(poll_failures, last_poll)
                     log(f"No usable config dir this cycle (próximo poll em {int(delay)}s)")
                     # Only surface the actionable "token expired" error when there
                     # is genuinely no token anywhere — a None payload can also mean
@@ -1708,6 +1746,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                     last_send = time.time()
                     last_poll = time.time()
                     poll_failures = 0
+                    save_poll_state(0, last_poll)
                     used_successfully = True
                     cached_payload = payload
                     remember_good_payload(payload)

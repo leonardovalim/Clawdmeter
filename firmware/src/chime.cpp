@@ -59,6 +59,11 @@ static const uint16_t CLICK_HZ[]  = {1568};   // G6
 static const uint16_t CLICK_MS[]  = {35};
 static const int      CLICK_NOTES = 1;
 
+// Aviso de limite próximo: dois toques descendentes (E6 -> C6), distinto da fanfarra.
+static const uint16_t WARN_HZ[]  = {1319, 1047};
+static const uint16_t WARN_MS[]  = {140, 220};
+static const int      WARN_NOTES = 2;
+
 // What the currently-queued task should play. Read by tone_task, written by the
 // chime_play_* entry points under the `playing` latch, so it can't race.
 static const uint16_t* tone_hz    = nullptr;
@@ -115,6 +120,10 @@ static void queue_tones(const uint16_t* hz, const uint16_t* ms, int n, float amp
 
 void chime_play_fanfare(void) {
     queue_tones(FANFARE_HZ, FANFARE_MS, FANFARE_NOTES, 9000.0f, "fanfare");
+}
+
+void chime_play_warn(void) {
+    queue_tones(WARN_HZ, WARN_MS, WARN_NOTES, 7000.0f, "warn");
 }
 
 void chime_play_click(void) {

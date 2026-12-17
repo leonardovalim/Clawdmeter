@@ -158,6 +158,7 @@ The boot screen is `SCREEN_SPLASH` and only advances on a physical button press,
 - **Testes:** `pio test -e native -d firmware` (Unity, host: `usage_rate`, `reset_fmt`); daemon: `python -m pytest daemon/tests` (precisa `pytest-asyncio`).
 - **`installer/` é cópia manual do `daemon/`:** rode `tools/sync-installer.sh` antes de distribuir (`--check` sai com 1 se estiver defasado). Inclui `firmware/src/logo.h`, que o tray lê.
 - **Payload do daemon → aparelho:** `lt` (hora local, sempre; o aparelho mostra "Resets 16:10"), `tf` (12/24), `t` (relógio do título, só com `clock` ligado), `ag` (idade do dado em s nos reenvios do cache; a tela mostra "12 min ago" em âmbar a partir de 5 min).
+- **Alerta de limite (v4.1):** `limit_alert.{h,cpp}` (puro, testado no host) projeta o tempo até 100% com a taxa de `usage_rate_per_hour()`; se for ≤ 30 min e antes do reset, o rótulo da sessão vira âmbar "Limit ~15:40" (`format_limit_at`) e, com `chime` ligado, toca `sound_hal_play_warn()` uma vez por sessão. Constantes em `limit_alert.h`.
 - **Daemon macOS:** backoff exponencial do poll (60→600 s, Retry-After até 3600 s) e o último payload bom (≤ 30 min) ficam no processo, então sobrevivem às reconexões BLE e são reenviados ao conectar; log do tray rotaciona em 5 MB (`<log>.1`). O daemon que roda só pega código novo após `daemon/reset-macos.sh`.
 
 ## Icons

@@ -8,3 +8,7 @@
 // Retorna false (sem tocar no buffer) se não há hora ou reset: o chamador cai
 // no formato relativo ("Resets in 1h 52m").
 bool format_reset_at(int mins, long local_epoch, int clock_fmt, char* buf, size_t len);
+
+// Mesma conta, texto "Limit ~14:43" (ou "Limit ~Thu 02:00"): hora prevista de bater
+// o limite, usada pelo alerta de ritmo. `mins` = minutos até lá.
+bool format_limit_at(int mins, long local_epoch, int clock_fmt, char* buf, size_t len);

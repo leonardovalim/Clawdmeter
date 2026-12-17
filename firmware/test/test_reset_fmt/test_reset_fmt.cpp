@@ -41,6 +41,17 @@ void test_next_day_shows_weekday() {
     TEST_ASSERT_EQUAL_STRING("Resets Thu 02:00", b);
 }
 
+void test_limit_at() {
+    char b[24];
+    long now = at(2026, 12, 16, 14, 18);
+    TEST_ASSERT_TRUE(format_limit_at(25, now, 24, b, sizeof b));    // 14:43
+    TEST_ASSERT_EQUAL_STRING("Limit ~14:43", b);
+    TEST_ASSERT_TRUE(format_limit_at(25, now, 12, b, sizeof b));
+    TEST_ASSERT_EQUAL_STRING("Limit ~2:43 PM", b);
+    TEST_ASSERT_FALSE(format_limit_at(-1, now, 24, b, sizeof b));
+    TEST_ASSERT_FALSE(format_limit_at(25, 0, 24, b, sizeof b));
+}
+
 void test_weekly_several_days() {
     char b[24];
     long now = at(2026, 12, 16, 14, 18);
@@ -69,6 +80,7 @@ int main() {
     RUN_TEST(test_next_day_shows_weekday);
     RUN_TEST(test_weekly_several_days);
     RUN_TEST(test_midnight_12h);
+    RUN_TEST(test_limit_at);
     RUN_TEST(test_falls_back_without_clock_or_reset);
     return UNITY_END();
 }

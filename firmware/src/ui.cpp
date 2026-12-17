@@ -1504,9 +1504,13 @@ void ui_update(const UsageData* data) {
                         LV_ALIGN_OUT_RIGHT_TOP, 4, 12);
     } else {
         lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
-        if (!format_reset_at(data->session_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
+        const bool limit_alert = data->limit_alert_mins >= 0 &&
+            format_limit_at(data->limit_alert_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf));
+        if (!limit_alert &&
+            !format_reset_at(data->session_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
             format_reset_time(data->session_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_session_reset, buf);
+        lv_obj_set_style_text_color(lbl_session_reset, limit_alert ? COL_AMBER : COL_DIM, 0);
     }
 
     lv_bar_set_value(bar_session, s_pct, LV_ANIM_ON);

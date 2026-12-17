@@ -17,5 +17,9 @@ void sound_hal_play_reset(void);
 // refreshes. Same non-blocking, ignore-if-unsupported contract as _play_reset.
 void sound_hal_play_celebrate(void);
 
+// Two-note descending warning: "at this pace you hit the 5 h limit before the
+// reset". Same non-blocking, ignore-if-unsupported contract.
+void sound_hal_play_warn(void);
+
 // Very short blip acknowledging an on-screen button tap.
 void sound_hal_play_click(void);

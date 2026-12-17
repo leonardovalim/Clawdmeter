@@ -42,6 +42,7 @@ void chime_play_fanfare(void);
 // Queue a single short blip acknowledging a touch. Same non-blocking contract;
 // skipped if a longer sound is already playing.
 void chime_play_click(void);
+void chime_play_warn(void);
 
 // Queue `count` playbacks, `interval_ms` apart, driven non-blocking from
 // chime_tick(). Restarts the schedule if a sequence is already in progress.

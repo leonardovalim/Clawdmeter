@@ -1,6 +1,6 @@
 # Alerta de proximidade do limite de 5 h — design
 
-Status: **proposta** (escolhas feitas pelo autor da spec; o usuário pediu "escreve a spec com as suas escolhas" e ainda não revisou). Placa de referência: `waveshare_amoled_216`.
+Status: **implementada** (escolhas feitas pelo autor; usuário pediu "pode seguir"). Falta validar em hardware. Placa de referência: `waveshare_amoled_216`.
 
 ## Intenção
 

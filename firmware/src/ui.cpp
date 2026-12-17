@@ -217,6 +217,7 @@ static lv_obj_t* reset_num          = nullptr;  // número grande da contagem
 // ---- Usage screen widgets (single non-splash view) ----
 static lv_obj_t* usage_container;
 static lv_obj_t* lbl_title;
+static lv_obj_t* lbl_stale;   // "12 min ago" (amber) when the daemon resends cached data
 // Clock fed by the daemon: base epoch (local wall-clock seconds) + the lv_tick at
 // which it landed, so the title ticks forward locally between 60s payloads.
 static long     clock_base_epoch = 0;
@@ -255,6 +256,12 @@ static lv_obj_t* idle_group;            // the "Zzz" idle screen
 static uint32_t  last_data_ms = 0;      // lv_tick when the last valid usage update landed
 static bool      data_received = false; // any valid update since boot
 static int       view_state = -1;       // -1 unknown / 0 pair / 1 idle / 2 usage
+static bool      stale_wanted = false;  // dado velho (campo "ag"): rótulo só aparece na tela de uso viva
+static void apply_stale_visibility(void) {
+    if (!lbl_stale) return;
+    if (stale_wanted && view_state == 2) lv_obj_clear_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
+    else                                 lv_obj_add_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
+}
 static const uint32_t DATA_FRESH_MS = 90000;  // usage counts as "live" within this window (daemon sends ~60s)
 
 // ---- Shared ----
@@ -503,6 +510,15 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_set_style_text_font(lbl_title, &font_tiempos_56, 0);
     lv_obj_set_style_text_color(lbl_title, COL_TEXT, 0);
     lv_obj_align(lbl_title, LV_ALIGN_TOP_MID, 16, L.title_y);
+
+    // Aviso de dado velho: só aparece quando a API do daemon está fora e ele
+    // reenvia o último valor conhecido (campo "ag"). Fica na linha do título.
+    lbl_stale = lv_label_create(usage_container);
+    lv_label_set_text(lbl_stale, "");
+    lv_obj_set_style_text_font(lbl_stale, &font_styrene_16, 0);
+    lv_obj_set_style_text_color(lbl_stale, COL_AMBER, 0);
+    lv_obj_align(lbl_stale, LV_ALIGN_TOP_RIGHT, -22, L.title_y + 22);
+    lv_obj_add_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
 
     // Usage panels (shown when connected) live in a transparent full-size group
     // so they can be toggled against the pairing hint as one unit.
@@ -1436,6 +1452,19 @@ void ui_update(const UsageData* data) {
         lv_label_set_text(lbl_title, "Usage");
     }
 
+    // Dado reenviado do cache há >= 5 min: avisa em âmbar ("12 min ago", "1h 05m ago").
+    if (data->data_age_s >= 300) {
+        char ab[20];
+        const int am = data->data_age_s / 60;
+        if (am < 60) snprintf(ab, sizeof(ab), "%d min ago", am);
+        else         snprintf(ab, sizeof(ab), "%dh %02dm ago", am / 60, am % 60);
+        lv_label_set_text(lbl_stale, ab);
+        stale_wanted = true;
+    } else {
+        stale_wanted = false;
+    }
+    apply_stale_visibility();
+
     int s_pct = (int)(data->session_pct + 0.5f);
 
     if (data->enterprise) {
@@ -1589,6 +1618,7 @@ static void update_view_state(void) {
     lv_obj_add_flag(usage_group, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(v == 0 ? pair_group : v == 1 ? idle_group : usage_group,
                       LV_OBJ_FLAG_HIDDEN);
+    apply_stale_visibility();
 }
 
 void ui_tick_anim(void) {

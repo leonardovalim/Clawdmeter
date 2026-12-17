@@ -159,6 +159,21 @@ def remember_good_payload(payload: dict, now: float | None = None) -> None:
     _last_good_payload = (dict(payload), time.time() if now is None else now)
 
 
+AGE_STAMP_MIN = 30.0   # abaixo disso o dado conta como fresco (sem campo "ag")
+
+
+def stamp_age(payload: dict, fetched_at: float, now: float) -> dict:
+    """Cópia do payload com "ag" = idade do dado em segundos, se já passou de
+    AGE_STAMP_MIN. Usado nos reenvios do cache (reconexão, keep-alive, mídia):
+    sem isso o aparelho trata o reenvio como dado novo e mostra números velhos
+    como se fossem atuais quando a API está fora."""
+    out = {k: v for k, v in payload.items() if k != "ag"}
+    age = now - fetched_at
+    if age >= AGE_STAMP_MIN:
+        out["ag"] = int(age)
+    return out
+
+
 def recent_cached_payload(now: float | None = None) -> dict | None:
     """Cópia do último payload bom se ele tem até CACHE_MAX_AGE segundos."""
     if _last_good_payload is None:
@@ -1699,13 +1714,14 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
     try:
         # Mostra o último dado conhecido já na conexão, sem esperar a API.
         cached_payload = recent_cached_payload()
+        cached_ts = _last_good_payload[1] if _last_good_payload else time.time()
         if cached_payload is not None:
             mi = await _get_media_info()
             if mi is None:
                 cached_payload.pop("mi", None)
             else:
                 cached_payload["mi"] = mi
-            if await session.write_payload(cached_payload):
+            if await session.write_payload(stamp_age(cached_payload, cached_ts, time.time())):
                 last_send = time.time()
                 log("Reenviado o último dado conhecido (antes da chamada à API)")
         # link_dead covers what is_connected cannot: CoreBluetooth still
@@ -1738,7 +1754,8 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         # so the firmware's 90s freshness clock doesn't expire into
                         # "No data" while we're most likely still sitting at
                         # whatever % we last reported (e.g. 100%, exhausted).
-                        if await session.write_payload(cached_payload):
+                        if await session.write_payload(
+                                stamp_age(cached_payload, cached_ts, time.time())):
                             last_send = time.time()
                             if tray_state is not None:
                                 tray_state.set_connected(time.time())
@@ -1749,6 +1766,7 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                     save_poll_state(0, last_poll)
                     used_successfully = True
                     cached_payload = payload
+                    cached_ts = time.time()
                     remember_good_payload(payload)
                     if tray_state is not None:
                         tray_state.set_connected(time.time())
@@ -1767,14 +1785,16 @@ async def connect_and_run(target, stop_event: asyncio.Event, tray_state=None) ->
                         cached_payload.pop("mi", None)
                     else:
                         cached_payload["mi"] = mi
-                    if await session.write_payload(cached_payload):
+                    if await session.write_payload(
+                            stamp_age(cached_payload, cached_ts, time.time())):
                         last_send = time.time()
                         if tray_state is not None:
                             tray_state.set_connected(time.time())
                 # Backoff do poll em curso: reenvia o cache a cada ≤ 60 s, senão o
                 # firmware (90 s de frescor) cai em "No data".
                 if poll_failures > 0 and keepalive_due(time.time(), last_send):
-                    if await session.write_payload(cached_payload):
+                    if await session.write_payload(
+                            stamp_age(cached_payload, cached_ts, time.time())):
                         last_send = time.time()
                         if tray_state is not None:
                             tray_state.set_connected(time.time())

@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include "sprint_net.h"
+#include "data.h"
 
 #define DEVICE_NAME "Clawdmeter"
 
@@ -133,6 +134,27 @@ static char owner_addr[18] = {0};   // owner identity address, e.g. "aa:bb:cc:dd
 static bool owner_set = false;
 static const char* ZERO_ADDR = "00:00:00:00:00:00";
 
+// --- Encryption watchdog ----------------------------------------------------
+//
+// Nothing in the data service *requires* encryption at the ATT layer (RX is a
+// plain WRITE), so a central can sit on an unencrypted link forever: it
+// connects, subscribes, writes usage JSON, and every write is silently dropped
+// by RxCallbacks. macOS lands in exactly that state whenever its own pairing
+// keys for us are gone (device removed from the Bluetooth panel, or a system
+// migration) — it happily reconnects the link-layer without ever pairing again,
+// while the host daemon writes without response and therefore sees no error at
+// all. Result: daemon says "connected, sending", macOS says connected, and the
+// screen sits on "Listening…" indefinitely.
+//
+// So we don't wait for the central to pair — we ask. While a link is
+// unencrypted we send a Security Request every SEC_RETRY_MS. If the peer lost
+// its keys but we still hold a bond for it, its pairing attempt lands on
+// NimBLE's BLE_GAP_EVENT_REPEAT_PAIRING handler, which drops our stale bond and
+// completes the fresh pairing — no gesture, no manual re-pair.
+static const uint32_t SEC_REQUEST_DELAY_MS = 800;   // let the fresh link settle
+static const uint32_t SEC_RETRY_MS         = 5000;  // re-ask while unencrypted
+static uint32_t sec_next_request_ms = 0;
+
 static void save_owner() {
     prefs.begin("clawd", false);
     prefs.putString("owner", owner_addr);
@@ -241,6 +263,9 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         if (s->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) {
             need_advertise = true;
         }
+        // Arm the encryption watchdog: if this link is still unencrypted shortly
+        // from now, we request pairing ourselves instead of waiting forever.
+        sec_next_request_ms = millis() + SEC_REQUEST_DELAY_MS;
     }
 
     void onDisconnect(NimBLEServer* s, NimBLEConnInfo& info, int reason) override {
@@ -259,6 +284,21 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         std::string id = info.getIdAddress().toString();
         Serial.printf("BLE: auth complete peer=%s bonded=%d enc=%d\n",
             id.c_str(), info.isBonded() ? 1 : 0, info.isEncrypted() ? 1 : 0);
+        if (!info.isEncrypted()) {
+            // Pairing was attempted and failed — leave the watchdog armed so we
+            // ask again, rather than silently accepting a useless link.
+            sec_next_request_ms = millis() + SEC_RETRY_MS;
+            return;
+        }
+        // macOS only marks a bonded HID peripheral as "connected" for API
+        // purposes (retrieveConnectedPeripheralsWithServices_, used by the
+        // daemon to reconnect) once it has received an actual HID input
+        // report — see the tray.py macOS gotcha docs. Waking from light-sleep
+        // never presses a physical key (touch/IMU/PWR don't map to one), so
+        // without this nudge the link sits authenticated-but-invisible to the
+        // daemon until the user happens to press GPIO0/18. A no-op release
+        // report is enough to make macOS hold the link immediately.
+        ble_keyboard_release();
         if (id == ZERO_ADDR) return;
         if (!owner_set) {
             claim_owner(id);
@@ -276,6 +316,9 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
         std::string id = info.getIdAddress().toString();
         if (!info.isEncrypted()) {
             Serial.println("BLE: dropping RX write from unencrypted link");
+            // Tell the daemon — otherwise its write succeeds at the ATT layer
+            // and the drop is invisible on the host side.
+            ble_send_nack();
             return;
         }
         if (id == ZERO_ADDR) return;
@@ -333,7 +376,11 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 // device's own NVS, it doesn't affect who owns the data channel.
 class ProvCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
-        if (!info.isEncrypted()) return;                 // same gate as RxCallbacks
+        if (!info.isEncrypted()) {                       // same gate as RxCallbacks
+            Serial.println("BLE: dropping PROV write from unencrypted link");
+            ble_send_nack();
+            return;
+        }
         std::string v = chr->getValue();
         JsonDocument doc;
         if (deserializeJson(doc, v)) return;
@@ -380,7 +427,7 @@ void ble_init(void) {
 
     server = NimBLEDevice::createServer();
     static ServerCallbacks serverCb;
-    server->setCallbacks(&serverCb);
+    server->setCallbacks(&serverCb, false);  // static: NimBLE NÃO deleta no deinit
 
     // --- HID keyboard service ---
     hid_dev = new NimBLEHIDDevice(server);
@@ -398,6 +445,8 @@ void ble_init(void) {
     // (Space, Shift+Tab, media keys) so the physical layout is irrelevant;
     // advertise a known one to skip the wizard.
     hid_dev->setHidInfo(33, 0x02);
+    // Placeholder until the first real reading lands (main.cpp calls
+    // ble_set_battery_level() every loop tick once power_hal is up).
     hid_dev->setBatteryLevel(100);
     input_kbd   = hid_dev->getInputReport(1);  // report ID 1 — keyboard
     input_media = hid_dev->getInputReport(2);  // report ID 2 — consumer control
@@ -439,6 +488,38 @@ void ble_tick(void) {
     if (need_advertise) {
         need_advertise = false;
         start_advertising();
+    }
+
+    // Encryption watchdog — see the SEC_* constants at the top of this file.
+    if (server && server->getConnectedCount() > 0 &&
+        (int32_t)(millis() - sec_next_request_ms) >= 0) {
+        sec_next_request_ms = millis() + SEC_RETRY_MS;
+        for (size_t i = 0; i < server->getConnectedCount(); i++) {
+            NimBLEConnInfo info = server->getPeerInfo(i);
+            if (info.isEncrypted()) continue;
+            int rc = 0;
+            bool ok = NimBLEDevice::startSecurity(info.getConnHandle(), &rc);
+            Serial.printf("BLE: link with %s unencrypted — requesting pairing (ok=%d rc=%d)\n",
+                info.getAddress().toString().c_str(), ok ? 1 : 0, rc);
+        }
+    }
+}
+
+void ble_debug_status(void) {
+    Serial.println("=== ble status ===");
+    Serial.printf("  state       : %d (CONNECTED=%d)\n", (int)state, (int)BLE_STATE_CONNECTED);
+    Serial.printf("  bonds       : %d\n", (int)NimBLEDevice::getNumBonds());
+    Serial.printf("  owner       : %s\n", owner_set ? owner_addr : "(none)");
+    Serial.printf("  got data    : %d\n", has_received_data ? 1 : 0);
+    size_t n = server ? server->getConnectedCount() : 0;
+    Serial.printf("  connections : %u\n", (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
+        NimBLEConnInfo info = server->getPeerInfo(i);
+        Serial.printf("    [%u] %s id=%s enc=%d bonded=%d auth=%d\n",
+            (unsigned)i, info.getAddress().toString().c_str(),
+            info.getIdAddress().toString().c_str(),
+            info.isEncrypted() ? 1 : 0, info.isBonded() ? 1 : 0,
+            info.isAuthenticated() ? 1 : 0);
     }
 }
 
@@ -498,15 +579,40 @@ bool ble_take_album_art(const uint8_t** buf, int* w, int* h) {
 #endif
 }
 
-void ble_send_telemetry(int battery_pct, int screen_id, bool charging) {
+void ble_send_telemetry(int battery_pct, int screen_id, bool charging,
+                        const UsageData* ud) {
     if (state == BLE_STATE_CONNECTED && tx_char) {
-        char buf[64];
-        snprintf(buf, sizeof(buf),
-            "{\"bat\":%d,\"sc\":%d,\"chg\":%d}",
+        char buf[200];
+        int len = snprintf(buf, sizeof(buf),
+            "{\"bat\":%d,\"sc\":%d,\"chg\":%d",
             battery_pct, screen_id, charging ? 1 : 0);
-        tx_char->setValue((uint8_t*)buf, strlen(buf));
+        if (ud && ud->has_burndown) {
+            len += snprintf(buf + len, sizeof(buf) - len,
+                ",\"bd_td\":%d,\"bd_dg\":%d,\"bd_dn\":%d,\"bd_tt\":%d"
+                ",\"bd_sn\":\"%s\",\"bd_src\":%d",
+                ud->bd_todo, ud->bd_doing, ud->bd_done, ud->bd_total,
+                ud->bd_name, ud->bd_source_wifi ? 1 : 0);
+        }
+        buf[len++] = '}';
+        buf[len] = '\0';
+        tx_char->setValue((uint8_t*)buf, len);
         tx_char->notify();
     }
+}
+
+#ifdef DIAG_SLEEP
+void ble_send_diag(const char* json) {
+    if (state == BLE_STATE_CONNECTED && tx_char) {
+        tx_char->setValue((uint8_t*)json, strlen(json));
+        tx_char->notify();
+    }
+}
+#endif
+
+void ble_set_battery_level(int pct) {
+    if (!hid_dev || pct < 0) return;
+    if (pct > 100) pct = 100;
+    hid_dev->setBatteryLevel((uint8_t)pct, state == BLE_STATE_CONNECTED);
 }
 
 void ble_send_nack(void) {
@@ -561,3 +667,30 @@ static void ble_media_key_tap(uint8_t bit) {
 void ble_media_play_pause(void)  { ble_media_key_tap(MEDIA_BIT_PLAY_PAUSE); }
 void ble_media_next_track(void)  { ble_media_key_tap(MEDIA_BIT_NEXT_TRACK); }
 void ble_media_prev_track(void)  { ble_media_key_tap(MEDIA_BIT_PREV_TRACK); }
+
+void ble_sleep_prepare(void) {
+    NimBLEDevice::stopAdvertising();
+    if (server) {
+        for (size_t i = 0; i < server->getConnectedCount(); i++) {
+            server->disconnect(server->getPeerInfo(i).getConnHandle());
+        }
+        // disconnect() é assíncrono: sem esperar, o host task processa o
+        // evento de disconnect com o stack já desmontado pelo deinit
+        // (crash PC=0 em nimble_port_run). Timeout defensivo de 2s.
+        uint32_t deadline = millis() + 2000;
+        while (server->getConnectedCount() > 0 && (int32_t)(millis() - deadline) < 0) {
+            delay(10);
+        }
+    }
+    NimBLEDevice::deinit(true);   // release controller + host stack
+    server = nullptr;             // demais ponteiros (hid_dev, *_char) são
+                                  // reatribuídos pelo ble_init() no wake
+    state = BLE_STATE_INIT;
+    // Ao reconectar, o onSubscribe do REQ_CHAR pede refresh imediato — a tela
+    // repopula na hora em vez de esperar o poll de 60s do daemon.
+    has_received_data = false;
+}
+
+void ble_sleep_wake(void) {
+    ble_init();
+}

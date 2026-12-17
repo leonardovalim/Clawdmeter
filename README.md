@@ -15,7 +15,7 @@ A few extra screens and a no-PC WiFi setup, layered on top of the original usage
 **Also in this fork:**
 
 - **📶 WiFi Sprint sync** — the device fetches sprint/burndown data over WiFi on its own (TLS on the ESP32-S3), independent of the host daemon, and shows an on-screen source badge (WiFi vs BLE).
-- **🔧 On-device WiFi provisioning** — captive-portal setup (SoftAP + QR + web form), auto-triggered when there's no WiFi *and* no BLE, plus a two-button "forget WiFi" reset gesture with an on-screen countdown.
+- **🔧 On-device WiFi provisioning** — captive-portal setup (SoftAP + QR + web form) opened by holding both side buttons (or the `portal` serial command), plus the same two-button gesture to "forget WiFi" with an on-screen countdown. The automatic "no WiFi *and* no BLE" trigger exists in code but is effectively disabled, because BLE advertising from boot takes priority.
 - **🎵 Now Playing / media screen** — shows the current track (with album art) and sends media keys over BLE HID, so it doubles as a Spotify remote — tap to play/pause, swipe for next/previous:
 
 <p align="center">

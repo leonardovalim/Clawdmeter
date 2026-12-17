@@ -18,6 +18,7 @@ static uint32_t fade_last_step_ms = 0;
 static uint8_t  fade_from = DISPLAY_DEFAULT_BRIGHTNESS;
 static uint8_t  fade_to   = 0;
 static uint8_t  awake_brightness = DISPLAY_DEFAULT_BRIGHTNESS;  // user-set "full" level (brightness.cpp)
+static uint32_t timeout_ms = IDLE_TIMEOUT_MS;  // adaptive; see idle_set_timeout_ms()
 
 static void apply_brightness(uint8_t b) {
     display_hal_set_brightness(b);
@@ -43,6 +44,10 @@ void idle_set_awake_brightness(uint8_t level) {
     if (state == STATE_AWAKE) apply_brightness(level);
 }
 
+void idle_set_timeout_ms(uint32_t ms) {
+    timeout_ms = ms;
+}
+
 void idle_note_activity(void) {
     last_activity_ms = millis();
     if (state == STATE_FADING_IN) return;
@@ -53,7 +58,22 @@ void idle_note_activity(void) {
     state = STATE_FADING_IN;
 }
 
+#ifdef DIAG_SLEEP
+static uint32_t dbg_consumed = 0, dbg_consume_calls = 0;
+void idle_debug_print(void) {
+    static const char* n[] = {"AWAKE", "FADING_OUT", "ASLEEP", "FADING_IN"};
+    Serial.printf("idle: state=%s age_ms=%lu timeout_ms=%lu consume_calls=%lu consumed=%lu\n",
+                  n[state], (unsigned long)(millis() - last_activity_ms),
+                  (unsigned long)timeout_ms, (unsigned long)dbg_consume_calls,
+                  (unsigned long)dbg_consumed);
+}
+#endif
+
 bool idle_consume_wake_press(void) {
+#ifdef DIAG_SLEEP
+    dbg_consume_calls++;
+    if (state != STATE_AWAKE) dbg_consumed++;
+#endif
     if (state == STATE_ASLEEP || state == STATE_FADING_OUT) {
         uint32_t now = millis();
         last_activity_ms = now;
@@ -69,6 +89,10 @@ bool idle_consume_wake_press(void) {
     }
     last_activity_ms = millis();
     return false;
+}
+
+bool idle_is_dark(void) {
+    return state == STATE_ASLEEP;
 }
 
 bool idle_is_asleep(void) {
@@ -90,7 +114,7 @@ void idle_tick(void) {
 
     switch (state) {
     case STATE_AWAKE:
-        if (now - last_activity_ms >= IDLE_TIMEOUT_MS) {
+        if (now - last_activity_ms >= timeout_ms) {
             begin_fade(0, now);
             state = STATE_FADING_OUT;
         }

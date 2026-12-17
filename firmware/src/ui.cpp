@@ -10,6 +10,7 @@
 #include "hal/sound_hal.h"
 #include "ble.h"
 #include "version.h"
+#include "reset_fmt.h"
 #include "ble.h"
 
 // Custom fonts (scaled for 314 PPI, ~1.9x from original 165 PPI)
@@ -216,6 +217,7 @@ static lv_obj_t* reset_num          = nullptr;  // número grande da contagem
 // ---- Usage screen widgets (single non-splash view) ----
 static lv_obj_t* usage_container;
 static lv_obj_t* lbl_title;
+static lv_obj_t* lbl_stale;   // "12 min ago" (amber) when the daemon resends cached data
 // Clock fed by the daemon: base epoch (local wall-clock seconds) + the lv_tick at
 // which it landed, so the title ticks forward locally between 60s payloads.
 static long     clock_base_epoch = 0;
@@ -254,6 +256,12 @@ static lv_obj_t* idle_group;            // the "Zzz" idle screen
 static uint32_t  last_data_ms = 0;      // lv_tick when the last valid usage update landed
 static bool      data_received = false; // any valid update since boot
 static int       view_state = -1;       // -1 unknown / 0 pair / 1 idle / 2 usage
+static bool      stale_wanted = false;  // dado velho (campo "ag"): rótulo só aparece na tela de uso viva
+static void apply_stale_visibility(void) {
+    if (!lbl_stale) return;
+    if (stale_wanted && view_state == 2) lv_obj_clear_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
+    else                                 lv_obj_add_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
+}
 static const uint32_t DATA_FRESH_MS = 90000;  // usage counts as "live" within this window (daemon sends ~60s)
 
 // ---- Shared ----
@@ -367,6 +375,9 @@ static lv_obj_t* make_bar(lv_obj_t* parent, int x, int y, int w, int h) {
     lv_obj_set_style_bg_color(bar, COL_GREEN, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
     lv_obj_set_style_radius(bar, 6, LV_PART_INDICATOR);
+    // lv_bar é CLICKABLE por padrão e engolia o toque: sem BUBBLE o clique não
+    // chegava ao global_click_cb do container (toque sobre a barra = nada).
+    lv_obj_add_flag(bar, LV_OBJ_FLAG_EVENT_BUBBLE);
     return bar;
 }
 
@@ -500,6 +511,15 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_set_style_text_color(lbl_title, COL_TEXT, 0);
     lv_obj_align(lbl_title, LV_ALIGN_TOP_MID, 16, L.title_y);
 
+    // Aviso de dado velho: só aparece quando a API do daemon está fora e ele
+    // reenvia o último valor conhecido (campo "ag"). Fica no canto esquerdo da linha do título (bateria à direita).
+    lbl_stale = lv_label_create(usage_container);
+    lv_label_set_text(lbl_stale, "");
+    lv_obj_set_style_text_font(lbl_stale, &font_styrene_16, 0);
+    lv_obj_set_style_text_color(lbl_stale, COL_AMBER, 0);
+    lv_obj_align(lbl_stale, LV_ALIGN_TOP_LEFT, L.margin, L.title_y + 22);   // esquerda: a bateria ocupa o canto direito
+    lv_obj_add_flag(lbl_stale, LV_OBJ_FLAG_HIDDEN);
+
     // Usage panels (shown when connected) live in a transparent full-size group
     // so they can be toggled against the pairing hint as one unit.
     usage_group = lv_obj_create(usage_container);
@@ -571,6 +591,7 @@ static void heatmap_build(Heatmap* hm, lv_obj_t* parent, int y, int h) {
         lv_obj_set_style_radius(bg, 2, 0);
         lv_obj_set_style_pad_all(bg, 0, 0);
         lv_obj_clear_flag(bg, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(bg, LV_OBJ_FLAG_EVENT_BUBBLE);   // toque no heatmap alterna a tela
 
         hm->fill[i] = lv_obj_create(bg);
         lv_obj_set_size(hm->fill[i], bar_w - 2, 0);
@@ -580,6 +601,7 @@ static void heatmap_build(Heatmap* hm, lv_obj_t* parent, int y, int h) {
         lv_obj_set_style_border_width(hm->fill[i], 0, 0);
         lv_obj_set_style_radius(hm->fill[i], 2, 0);
         lv_obj_clear_flag(hm->fill[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(hm->fill[i], LV_OBJ_FLAG_EVENT_BUBBLE);
     }
 }
 
@@ -791,7 +813,7 @@ static void update_pace_screen(const UsageData* data) {
     char reset[24];
     const int mins = data->session_reset_mins;
     if (mins < 0)                    reset[0] = '\0';
-    else if (data->clock_epoch > 0) { char t[12]; fmt_clock(data->clock_epoch + (long)mins * 60, t, sizeof(t));
+    else if (data->local_epoch > 0) { char t[12]; fmt_clock(data->local_epoch + (long)mins * 60, t, sizeof(t));
                                       snprintf(reset, sizeof(reset), " · reset %s", t); }
     else                            { char r[12]; fmt_rel(mins, r, sizeof(r));
                                       snprintf(reset, sizeof(reset), " · reset em %s", r); }
@@ -822,9 +844,9 @@ static void update_pace_screen(const UsageData* data) {
             float hrs = (100.0f - data->session_pct) / pace_rate;
             if (hrs < 0.0f) hrs = 0.0f;   // already at/over 100
             int   out_mins = (int)(hrs * 60.0f + 0.5f);
-            if (data->clock_epoch > 0) {
+            if (data->local_epoch > 0) {
                 char t[12];
-                fmt_clock(data->clock_epoch + (long)out_mins * 60, t, sizeof(t));
+                fmt_clock(data->local_epoch + (long)out_mins * 60, t, sizeof(t));
                 snprintf(status, sizeof(status), "Esgota ~%s%s", t, reset);
             } else {
                 char r[12];
@@ -1048,6 +1070,7 @@ static void init_burndown_screen(lv_obj_t* scr) {
     lv_obj_align(chart_bd, LV_ALIGN_TOP_MID, 0, 120);
     lv_chart_set_type(chart_bd, LV_CHART_TYPE_LINE);
     lv_chart_set_update_mode(chart_bd, LV_CHART_UPDATE_MODE_SHIFT);
+    lv_obj_add_flag(chart_bd, LV_OBJ_FLAG_EVENT_BUBBLE);   // toque no gráfico alterna a tela
     lv_chart_set_div_line_count(chart_bd, 4, 0);
     lv_obj_set_style_bg_color(chart_bd, COL_BAR_BG, 0);
     lv_obj_set_style_bg_opa(chart_bd, LV_OPA_COVER, 0);
@@ -1418,6 +1441,7 @@ void ui_update(const UsageData* data) {
     last_data_ms = lv_tick_get();   // a valid usage update just landed → dot goes green
     data_received = true;
 
+    if (data->local_epoch > 0) clock_fmt = data->clock_fmt;   // reset labels + Pace use it even with the title clock off
     if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
         clock_base_epoch = data->clock_epoch;
         clock_base_ms = last_data_ms;
@@ -1427,6 +1451,19 @@ void ui_update(const UsageData* data) {
         clock_last_min = -1;
         lv_label_set_text(lbl_title, "Usage");
     }
+
+    // Dado reenviado do cache há >= 5 min: avisa em âmbar ("12 min ago", "1h 05m ago").
+    if (data->data_age_s >= 300) {
+        char ab[20];
+        const int am = data->data_age_s / 60;
+        if (am < 60) snprintf(ab, sizeof(ab), "%d min ago", am);
+        else         snprintf(ab, sizeof(ab), "%dh %02dm ago", am / 60, am % 60);
+        lv_label_set_text(lbl_stale, ab);
+        stale_wanted = true;
+    } else {
+        stale_wanted = false;
+    }
+    apply_stale_visibility();
 
     int s_pct = (int)(data->session_pct + 0.5f);
 
@@ -1467,7 +1504,8 @@ void ui_update(const UsageData* data) {
                         LV_ALIGN_OUT_RIGHT_TOP, 4, 12);
     } else {
         lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
-        format_reset_time(data->session_reset_mins, buf, sizeof(buf));
+        if (!format_reset_at(data->session_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
+            format_reset_time(data->session_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_session_reset, buf);
     }
 
@@ -1491,7 +1529,8 @@ void ui_update(const UsageData* data) {
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
         lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
         lv_obj_set_style_bg_color(bar_weekly, pct_color(data->weekly_pct), LV_PART_INDICATOR);
-        format_reset_time(data->weekly_reset_mins, buf, sizeof(buf));
+        if (!format_reset_at(data->weekly_reset_mins, data->local_epoch, data->clock_fmt, buf, sizeof(buf)))
+            format_reset_time(data->weekly_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_weekly_reset, buf);
     }
 
@@ -1579,6 +1618,7 @@ static void update_view_state(void) {
     lv_obj_add_flag(usage_group, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(v == 0 ? pair_group : v == 1 ? idle_group : usage_group,
                       LV_OBJ_FLAG_HIDDEN);
+    apply_stale_visibility();
 }
 
 void ui_tick_anim(void) {

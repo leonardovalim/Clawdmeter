@@ -9,6 +9,7 @@ static const BoardCaps caps = {
     .has_rotation = true,
     .has_battery = true,
     .has_imu = true,
+    .has_light_sleep = true,
 };
 
 const BoardCaps& board_caps(void) { return caps; }

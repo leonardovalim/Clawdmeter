@@ -3,6 +3,8 @@
 #include <lvgl.h>
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 
 #include "data.h"
 #include "ui.h"
@@ -11,6 +13,7 @@
 #include "usage_rate.h"
 #include "idle.h"
 #include "idle_cfg.h"
+#include "sleep.h"
 #include "brightness.h"
 #include "sprint_net.h"
 #include "wifi_portal.h"
@@ -24,6 +27,33 @@
 #include "hal/sound_hal.h"
 
 static UsageData usage = {};
+
+// Adaptive idle timeout inputs (see idle_cfg.h for the formula). Tracks how
+// long session_pct has gone unchanged; usage_rate_per_hour() covers the
+// "heavy pace" side, no separate state needed for that.
+static float    last_seen_session_pct = -1.0f;  // sentinel: no sample yet
+static uint32_t last_pct_change_ms = 0;
+
+// Slides IDLE_TIMEOUT_MS down toward IDLE_TIMEOUT_MIN_MS the longer
+// session_pct has sat unchanged (nobody's likely at the machine), and up
+// toward +IDLE_TIMEOUT_HEAVY_BONUS_MS the closer usage pace is to the Heavy
+// tier (someone's clearly at the machine, working hard). Called every
+// loop() so the stale side keeps sliding even between BLE payloads.
+static uint32_t compute_idle_timeout_ms(uint32_t now) {
+    uint32_t stale_ms = now - last_pct_change_ms;
+    float stale_frac = (float)stale_ms / (float)PCT_STALE_RAMP_MS;
+    if (stale_frac > 1.0f) stale_frac = 1.0f;
+
+    float rate = usage_rate_per_hour();  // -1 while warming up/unknown
+    float rate_frac = (rate <= 0.0f) ? 0.0f : rate / USAGE_RATE_HEAVY_PCT_PER_HOUR;
+    if (rate_frac > 1.0f) rate_frac = 1.0f;
+
+    float ms = (float)IDLE_TIMEOUT_MS
+             - (float)(IDLE_TIMEOUT_MS - IDLE_TIMEOUT_MIN_MS) * stale_frac
+             + (float)IDLE_TIMEOUT_HEAVY_BONUS_MS * rate_frac;
+    if (ms < (float)IDLE_TIMEOUT_MIN_MS) ms = (float)IDLE_TIMEOUT_MIN_MS;
+    return (uint32_t)ms;
+}
 
 // ---- LVGL draw buffers (partial render mode) ----
 // PSRAM-equipped boards (S3) can comfortably hold larger strips. PSRAM-free
@@ -120,6 +150,8 @@ static bool parse_json(const char* json, UsageData* out) {
     out->period_days = doc["pd"] | 30;
     strlcpy(out->reset_date, doc["rd"] | "", sizeof(out->reset_date));
     out->clock_epoch = doc["t"] | 0L;
+    out->data_age_s = doc["ag"] | 0;
+    out->local_epoch = doc["lt"] | (doc["t"] | 0L);   // older daemons only send "t" (clock on)
     out->clock_fmt = doc["tf"] | 24;
     out->ok = doc["ok"] | false;
 
@@ -249,6 +281,61 @@ static void send_screenshot() {
 #endif
 }
 
+static const char* reset_reason_str(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:   return "POWERON (power-on / cabo plugado)";
+        case ESP_RST_EXT:       return "EXT (reset externo/botão)";
+        case ESP_RST_SW:        return "SW (esp_restart / esptool)";
+        case ESP_RST_PANIC:     return "PANIC (crash/exceção)";
+        case ESP_RST_INT_WDT:   return "INT_WDT (interrupt watchdog)";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT (nosso watchdog do loop travado)";
+        case ESP_RST_WDT:       return "WDT (outro watchdog)";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT (queda de tensão)";
+        case ESP_RST_SDIO:      return "SDIO";
+        case ESP_RST_USB:       return "USB (reset via porta USB nativa, ex: flash/esptool)";
+        case ESP_RST_JTAG:      return "JTAG";
+        case ESP_RST_EFUSE:     return "EFUSE (erro de efuse)";
+        case ESP_RST_PWR_GLITCH: return "PWR_GLITCH (glitch de energia)";
+        case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP (dupla exceção)";
+        default:                return "outro/desconhecido";
+    }
+}
+
+// Última etapa do loop() alcançada, em RTC_NOINIT: sobrevive ao reset do TWDT e
+// diz ONDE o loop travou (0 = nunca rodou). Custo: uma escrita de inteiro.
+static RTC_NOINIT_ATTR uint32_t loop_stage_magic;
+static RTC_NOINIT_ATTR uint32_t loop_stage_val;
+// Cópia (RAM normal) da etapa do boot ANTERIOR, tirada no início do setup(): o
+// loop() sobrescreve loop_stage_val na primeira volta, e o comando "status" roda
+// dentro do próprio loop, então lê-lo ao vivo mostraria sempre o boot atual.
+static uint32_t prev_loop_stage = 0xFFFFFFFFu;
+#define LSTAGE(n) (loop_stage_val = (n))
+static const char* const LSTAGE_NAMES[] = {"-", "idle_tick", "sleep_tick", "lv_timer_handler",
+    "ui_tick_anim", "ble_tick", "wifi_portal_tick", "sprint_net_tick", "power_hal_tick",
+    "imu_tick", "sound/splash tick", "display_hal_tick", "botoes/ble/telemetria", "ble_has_data/parse",
+    "ui_update", "delay"};
+
+// Serial "status": motivo do último reset + uptime, pra distinguir um wake
+// normal do light-sleep de uma recuperação real do watchdog sem precisar
+// reflashar (o que apagaria o registrador de reset antes de lermos).
+static void print_status(void) {
+    Serial.printf("reset reason: %s\n", reset_reason_str(esp_reset_reason()));
+    if (prev_loop_stage != 0xFFFFFFFFu) {
+        Serial.printf("loop: ultima etapa do boot anterior = %s\n",
+            prev_loop_stage < (sizeof(LSTAGE_NAMES) / sizeof(LSTAGE_NAMES[0])) ? LSTAGE_NAMES[prev_loop_stage] : "?");
+    }
+    Serial.printf("uptime_ms: %lu\n", (unsigned long)millis());
+    Serial.printf("free heap: %u bytes\n", (unsigned)esp_get_free_heap_size());
+    // Pool interno do LVGL: com LV_ASSERT_MALLOC o esgotamento vira while(1) e o
+    // watchdog reinicia. Se used_pct ficar perto de 100 depois de passar pelas
+    // telas (ex.: confete), é hora de aumentar LV_MEM_SIZE.
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    Serial.printf("lvgl pool: %u%% usado (livre %u de %u bytes, maior bloco %u, frag %u%%)\n",
+                  (unsigned)mon.used_pct, (unsigned)mon.free_size, (unsigned)mon.total_size,
+                  (unsigned)mon.free_biggest_size, (unsigned)mon.frag_pct);
+}
+
 static void check_serial_cmd() {
     while (Serial.available()) {
         char c = Serial.read();
@@ -257,7 +344,18 @@ static void check_serial_cmd() {
             if (strcmp(cmd_buf, "screenshot") == 0) send_screenshot();
             else if (strcmp(cmd_buf, "buzz") == 0)  sound_hal_play_reset();
             else if (strcmp(cmd_buf, "wifi") == 0)  sprint_net_debug_status();
+            else if (strcmp(cmd_buf, "ble") == 0)   ble_debug_status();
             else if (strcmp(cmd_buf, "portal") == 0) wifi_portal_start(true);
+            else if (strcmp(cmd_buf, "status") == 0) print_status();
+#ifdef DIAG_SLEEP
+            else if (strcmp(cmd_buf, "touchdbg") == 0) {
+                print_status();
+                idle_debug_print();
+                sleep_diag_print();
+                power_hal_debug();
+                touch_hal_debug();
+            }
+#endif
             cmd_pos = 0;
         } else if (cmd_pos < CMD_BUF_SIZE - 1) {
             cmd_buf[cmd_pos++] = c;
@@ -271,16 +369,41 @@ static void check_serial_cmd() {
 // reset line). Called exactly once at the start of setup().
 extern "C" void board_init(void);
 
+// Catches a fully wedged loop() — e.g. a blocking I2C or BLE call that never
+// returns inside the sleep/wake path — and reboots with a backtrace instead
+// of requiring a manual power cycle. Fed once per loop() iteration and once
+// per sleep_cycle() iteration (sleep.cpp), so legitimate long light-sleep
+// stretches never trip it; only a single iteration/call hanging past
+// timeout_ms does.
+static void watchdog_init(void) {
+    esp_task_wdt_config_t wdt_cfg = {
+        .timeout_ms = 12000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    if (esp_task_wdt_init(&wdt_cfg) == ESP_ERR_INVALID_STATE) {
+        esp_task_wdt_reconfigure(&wdt_cfg);  // arduino-esp32 already init'd it for idle tasks
+    }
+    esp_task_wdt_add(NULL);  // subscribe the loop task
+}
+
 void setup() {
+    // RTC_NOINIT só é confiável quando não foi power-on (aí tem lixo).
+    if (loop_stage_magic == 0x4C535447u && esp_reset_reason() != ESP_RST_POWERON)
+        prev_loop_stage = loop_stage_val;
+    loop_stage_magic = 0;
     Serial.begin(115200);
     delay(300);
     Serial.println("{\"ready\":true}");
+
+    watchdog_init();
 
     board_init();
 
     display_hal_init();
     display_hal_begin();
     idle_init();        // takes over panel brightness and starts the idle timer
+    last_pct_change_ms = millis();  // avoid looking "stale" before the first payload
     brightness_init();  // load the user's saved brightness level and apply via idle
 
     power_hal_init();
@@ -394,25 +517,35 @@ static void pair_tick(void) {
 }
 
 void loop() {
-    idle_tick();
-    lv_timer_handler();
-    ui_tick_anim();
-    ble_tick();
-    wifi_portal_tick();
+    esp_task_wdt_reset();
+    loop_stage_magic = 0x4C535447u;
+    // Recomputed every loop() (not just on fresh BLE data) so the stale side
+    // of the ramp keeps sliding even while disconnected or between polls.
+    if (usage.valid) idle_set_timeout_ms(compute_idle_timeout_ms(millis()));
+#ifdef DIAG_SLEEP
+    sleep_diag_poll();
+#endif
+    LSTAGE(1); idle_tick();
+    LSTAGE(2); sleep_tick();   // se o painel apagou, bloqueia em light-sleep até um wake
+    LSTAGE(3); lv_timer_handler();
+    LSTAGE(4); ui_tick_anim();
+    LSTAGE(5); ble_tick();
+    LSTAGE(6); wifi_portal_tick();
     // No WiFi fetch while the setup AP is up — the portal owns the radio and we
     // want the memory headroom free (no concurrent TLS handshake).
-    if (!wifi_portal_active()) sprint_net_tick();
-    power_hal_tick();
-    imu_hal_tick();
+    LSTAGE(7); if (!wifi_portal_active()) sprint_net_tick();
+    LSTAGE(8); power_hal_tick();
+    LSTAGE(9); imu_hal_tick();
     // Enquanto o portal de setup está no ar, congela a troca de tela por
     // orientação — senão o QR (que só vive na tela Sprint) sairia de vista.
     if (!wifi_portal_active()) imu_screen_tick();
-    sound_hal_tick();
+    LSTAGE(10); sound_hal_tick();
     splash_tick();
     // Rotation transition (blank + ramp) would fight the idle fade — skip
     // ticks while the panel is dark. A rotation that happens during sleep
     // is detected by the next tick after wake and ramped in then.
-    if (!idle_is_asleep()) display_hal_tick();
+    LSTAGE(11); if (!idle_is_asleep()) display_hal_tick();
+    LSTAGE(12);
 
     // ---- Physical buttons ----
     //   PRIMARY   → HID Space  (Claude Code voice-mode PTT)
@@ -429,28 +562,37 @@ void loop() {
         // suprime o Space/Shift+Tab dos botões individuais e mostra a contagem;
         // ao completar, apaga as creds do NVS e sobe o portal de setup.
         static uint32_t combo_since = 0;
+        static bool combo_done = false;   // gesto já completou: espera soltar os botões
+        static bool primary_was = false, primary_wake_swallowed = false;
+        static bool secondary_was = false, secondary_wake_swallowed = false;
         bool combo = board_caps().button_count >= 2 &&
                      input_hal_is_held(INPUT_BTN_PRIMARY) &&
                      input_hal_is_held(INPUT_BTN_SECONDARY);
         if (combo) {
             if (combo_since == 0) { combo_since = millis(); ble_keyboard_release(); }
+            // Mantém o "estado anterior" em dia durante o gesto: senão, ao soltar
+            // um botão antes do outro, o que sobra gera uma borda de "pressionado"
+            // falsa e vaza Space / Shift+Tab pro host.
+            primary_was = true;
+            secondary_was = true;
             uint32_t held = millis() - combo_since;
-            if (held >= WIFI_RESET_ARM_MS) {
+            if (combo_done) {
+                // já resetou o WiFi neste gesto; não repete enquanto segurar
+            } else if (held >= WIFI_RESET_ARM_MS) {
                 int rem = (int)((WIFI_RESET_HOLD_MS + 999 - held) / 1000);
                 ui_wifi_reset_countdown(rem > 0 ? rem : 0);
             }
-            if (held >= WIFI_RESET_HOLD_MS) {
+            if (!combo_done && held >= WIFI_RESET_HOLD_MS) {
                 ui_wifi_reset_countdown(-1);
                 Serial.println("WiFi reset gesture: forget creds + portal");
                 sprint_net_forget();
                 wifi_portal_start(true);
-                combo_since = 0;
+                combo_done = true;
             }
         } else {
         if (combo_since != 0) { combo_since = 0; ui_wifi_reset_countdown(-1); }
+        combo_done = false;
 
-        static bool primary_was = false;
-        static bool primary_wake_swallowed = false;
         bool primary_now = input_hal_is_held(INPUT_BTN_PRIMARY);
         if (primary_now != primary_was) {
             if (primary_now) {
@@ -464,8 +606,6 @@ void loop() {
         }
 
         if (board_caps().button_count >= 2) {
-            static bool secondary_was = false;
-            static bool secondary_wake_swallowed = false;
             bool secondary_now = input_hal_is_held(INPUT_BTN_SECONDARY);
             if (secondary_now != secondary_was) {
                 if (secondary_now) {
@@ -501,12 +641,24 @@ void loop() {
     // Auto WiFi-setup: sem WiFi conectado E sem BLE por ~30s → sobe o portal
     // sozinho (onboarding). Cai quando WiFi ou BLE aparece — mas só se o portal
     // foi automático; o manual (gesto dos 2 botões) fica até o reboot pós-save.
+    // BLE é sempre prioridade: só dispara sozinho num dispositivo que nunca
+    // parou (sem bond salvo) — um dropout temporário de um dispositivo já
+    // pareado antes (ex: o host perdeu a retenção do link) não deve sequestrar
+    // a tela pro setup de WiFi; ele só precisa esperar o BLE reconectar.
     static uint32_t both_down_since = 0;
     bool data_link = sprint_net_wifi_up() || (ble_get_state() == BLE_STATE_CONNECTED);
     if (data_link) {
         both_down_since = 0;
         if (wifi_portal_active() && !wifi_portal_is_manual()) wifi_portal_stop();
-    } else if (!wifi_portal_active()) {
+    } else if (!wifi_portal_active() && ble_get_state() == BLE_STATE_INIT
+               && !ble_has_bonds()) {
+        // Só dispara o portal se o BLE nem inicializou. Se está anunciando,
+        // espera — o host pode só estar demorando pra conectar/re-bond.
+        // ATENÇÃO: ble_init() anuncia logo no boot, então BLE_STATE_INIT quase
+        // nunca é visto aqui e este auto-onboarding está na prática desligado
+        // (decisão do commit b020400: BLE tem prioridade). O portal abre pelo
+        // gesto dos 2 botões ou pelo comando serial "portal". (ble_has_bonds()
+        // por último: é caro e esta condição é avaliada a cada loop.)
         if (both_down_since == 0) both_down_since = millis();
         else if (millis() - both_down_since >= WIFI_AUTO_PORTAL_MS) wifi_portal_start(false);
     }
@@ -533,6 +685,7 @@ void loop() {
         last_pct = pct;
         last_charging = charging;
         ui_update_battery(pct, charging);
+        ble_set_battery_level(pct);
     }
     // Send telemetry on battery change or screen switch (throttled to 10s
     // so IMU rotation doesn't flood BLE — battery changes at 2s anyway).
@@ -547,6 +700,7 @@ void loop() {
     }
 
     check_serial_cmd();
+    LSTAGE(13);
 
     {
         const uint8_t* art;
@@ -556,13 +710,26 @@ void loop() {
 
     if (ble_has_data()) {
         if (parse_json(ble_get_data(), &usage)) {
+            // Feeds the adaptive idle timeout's stale side (see idle_cfg.h);
+            // epsilon avoids float jitter from re-parsing the same value.
+            if (last_seen_session_pct < 0.0f ||
+                fabsf(usage.session_pct - last_seen_session_pct) > 0.05f) {
+                last_seen_session_pct = usage.session_pct;
+                last_pct_change_ms = millis();
+            }
+            // Arma o wake por deadline: se o device dormir (BLE off) antes do
+            // reset da sessão, sleep_cycle() acorda na hora e toca o chime.
+            // Só vale a pena se havia algo a "zerar" (>=5%).
+            sleep_set_reset_deadline(
+                usage.chime && usage.session_pct >= 5.0f && usage.session_reset_mins >= 0,
+                millis() + (uint32_t)usage.session_reset_mins * 60000UL + 20000UL);
             int g_before = usage_rate_group();
             bool session_reset = usage_rate_sample(usage.session_pct);
             int g_after = usage_rate_group();
             // 5-hour session limit refilled → chime so the user knows they can
             // use Claude again (no-op on boards without a buzzer). Gated on the
             // daemon's opt-in `chime` config; the `buzz` serial cmd ignores it.
-            if (session_reset && usage.chime) {
+            if (session_reset && usage.chime && !sleep_take_reset_chimed()) {
                 Serial.println("session reset detected — chime");
                 sound_hal_play_reset();
             }
@@ -577,10 +744,10 @@ void loop() {
             // WiFi Sprint wins when fresh; otherwise the BLE bd already in
             // `usage` stays (fallback). No-op stub on non-WiFi boards.
             sprint_net_get(&usage);
-            ui_update(&usage);
+            LSTAGE(14); ui_update(&usage);
             // Send telemetry on every data receipt so the daemon always has a
             // fresh battery+screen snapshot to pair with this payload in the log.
-            ble_send_telemetry(pct, (int)cur_screen, charging);
+            ble_send_telemetry(pct, (int)cur_screen, charging, &usage);
             last_telem_ms = now_ms;
         } else {
             ble_send_nack();
@@ -594,9 +761,9 @@ void loop() {
         UsageData wifi_probe = usage;
         if (sprint_net_get(&wifi_probe) && !bd_snapshot_equal(wifi_probe, usage)) {
             usage = wifi_probe;
-            ui_update(&usage);
+            LSTAGE(14); ui_update(&usage);
         }
     }
 
-    delay(5);
+    LSTAGE(15); delay(5);
 }

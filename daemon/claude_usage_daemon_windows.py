@@ -876,6 +876,13 @@ class Session:
             log(f"Refresh subscription unavailable: {e}")
 
     async def write_payload(self, payload: dict) -> bool:
+        # TODO( parity with macOS daemon, feat/battery-optimization ): the
+        # firmware now NACKs app-layer write rejections (unencrypted link, bad
+        # JSON) with {"err":true} on TX_CHAR. The macOS daemon subscribes
+        # TX_CHAR and logs those nacks ("Device NACKed our last write") and
+        # logs "Sent:" only after a confirmed write — port both behaviors here
+        # (this handler still logs "Sending" optimistically and never sees
+        # nacks, so an app-layer drop is invisible in the Windows log).
         payload = _sanitize_display_strings(payload)
         data = json.dumps(payload, separators=(",", ":")).encode()
         log(f"Sending: {data.decode()}")

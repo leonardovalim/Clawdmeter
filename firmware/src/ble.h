@@ -15,12 +15,31 @@ const char* ble_get_device_name(void);
 const char* ble_get_mac_address(void);
 void ble_clear_bonds(void);
 bool ble_has_bonds(void);
+// Dumps link/bond/encryption state to serial (the `ble` serial command). The
+// answer to "daemon says connected but no data arrives" lives here: a link with
+// enc=0 has every RX write dropped.
+void ble_debug_status(void);
+
+// Light-sleep hooks. prepare() tears the whole NimBLE stack down so the BT
+// controller can power-gate during light sleep; wake() re-runs ble_init().
+// Bonds live in NVS and survive deinit — the host reconnects without
+// re-pairing, and the daemon's dropout-reconnect machinery does the rest.
+void ble_sleep_prepare(void);
+void ble_sleep_wake(void);
 bool ble_has_data(void);
 const char* ble_get_data(void);
 // Album art: true when the art state changed since the last call. *buf == nullptr
 // means "cleared" (no art for the current track). Always false on PSRAM-less boards.
 bool ble_take_album_art(const uint8_t** buf, int* w, int* h);
-void ble_send_telemetry(int battery_pct, int screen_id, bool charging);
+struct UsageData;
+void ble_send_telemetry(int battery_pct, int screen_id, bool charging,
+                        const struct UsageData* ud = nullptr);
+// Pushes the real battery % into the standard BLE Battery Service (0x2A19)
+// so the OS's own Bluetooth device list shows it (not just our custom data
+// channel above). pct < 0 (no battery on this board) is a no-op. Safe to
+// call before ble_init() completes bonding — it just sets/notifies the GATT
+// value, independent of the custom data-service connection state.
+void ble_set_battery_level(int pct);
 void ble_send_nack(void);
 void ble_request_refresh(void);
 
@@ -40,3 +59,7 @@ void ble_keyboard_release(void);
 void ble_media_play_pause(void);
 void ble_media_next_track(void);
 void ble_media_prev_track(void);
+
+#ifdef DIAG_SLEEP
+void ble_send_diag(const char* json);
+#endif

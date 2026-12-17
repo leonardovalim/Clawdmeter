@@ -23,6 +23,13 @@
 
 #define RING_SIZE 6
 
+// Intervalo mínimo entre amostras gravadas. O daemon reenvia o payload inteiro
+// a cada TICK de 5 s enquanto toca música (o "mi" muda a cada tick); sem este
+// filtro o ring de 6 posições enchia em ~25 s, nunca chegava a MIN_WINDOW_MS e
+// o ritmo ficava preso em "medindo" (grupo 0). Com ~55 s (o poll normal é 60 s)
+// o ring cobre ~5 min como sempre.
+#define MIN_SAMPLE_GAP_MS   55000UL
+
 struct Sample { uint32_t ms; float pct; };
 
 static Sample ring[RING_SIZE];
@@ -49,6 +56,13 @@ bool usage_rate_sample(float session_pct) {
             usage_rate_reset();
             was_reset = true;
         }
+    }
+
+    // Amostra fora do intervalo mínimo: já checamos o reset acima, mas não
+    // grava (ver MIN_SAMPLE_GAP_MS).
+    if (count > 0 && !was_reset) {
+        uint8_t latest = (head + RING_SIZE - 1) % RING_SIZE;
+        if (now - ring[latest].ms < MIN_SAMPLE_GAP_MS) return false;
     }
 
     ring[head] = { now, session_pct };
